@@ -1,0 +1,22 @@
+TightVNC Server 2.8.88 (GNU GPL version 2), modified for NewLAN-VNC.
+
+Modifications (functional names only; protocol and screen capture behavior unchanged):
+  - Windows service name: tvnserver -> NewLanVncEngine
+  - Registry settings path: Software\TightVNC\Server -> Software\NewLanVNC\Engine
+  - Unique mutex/pipe/window-class/event names prefixed with NewLanVnc
+  - Reverse-connection history path moved under Software\NewLanVNC\Control
+
+The complete corresponding source code of this modified version is included
+in the release package:
+  engine-src\tightvnc-2.8.88-newlanvnc-src.zip
+
+Unmodified upstream source for TightVNC 2.8.88 is available at:
+  https://www.tightvnc.com/download/2.8.88/tightvnc-2.8.88-src-gpl.zip
+
+Bundled binaries:
+  64-bit: tvnserver.exe, screenhooks32.dll, screenhooks64.dll, hookldr.exe, sas.dll
+  32-bit: tvnserver.exe, screenhooks32.dll, sas.dll
+
+This program is free software; you can redistribute it and/or modify it
+under the terms of the GNU General Public License version 2 as published
+by the Free Software Foundation (see LICENSE-GPL-2.0.txt).

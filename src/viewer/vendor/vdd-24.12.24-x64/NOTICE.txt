@@ -1,0 +1,29 @@
+Virtual-Display-Driver 24.12.24 x64 — internal validation copy
+
+Source:
+  https://github.com/VirtualDrivers/Virtual-Display-Driver
+  Release 24.12.24:
+  https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/tag/24.12.24
+  Asset Signed-Driver-v24.12.24-x64.zip
+  SHA-256: f93e7ce3d640c83c419b1b72d2c83b2d8e34d83e8b7ba11f3328a40d2da82fa4
+
+License:
+  MIT License, Copyright (c) 2024 Virtual Display
+  See driver/LICENSE.txt. The MIT license permits redistribution with notice.
+
+Signing:
+  MttVDD.dll and mttvdd.cat are Authenticode-valid and signed by
+  "CN=SignPath Foundation, O=SignPath Foundation, L=Lewes, S=Delaware, C=US",
+  chaining to a public GlobalSign root. This is a user-mode IddCx/UMDF driver;
+  it is not Microsoft WHQL/attestation-signed and does not install a self-signed
+  root certificate. Corporate EDR/application-control policy may still block it.
+
+File SHA-256 (this kit):
+  c9ca837f57a98fbd43bc416a7f535a95843626e7759eaf85cf0cd7ce334dbb05  MttVDD.dll
+  550d211fe481e74dfe3f9d724ed78be48b3a9113405965d683d9373e8d672f5d  MttVDD.inf
+  08a0093fc9b2e32b287a6f8a77ca4de0a31830d29fc33d2b13a918dc859468f6  mttvdd.cat
+  edb2501d6d5da17f66d15d4b97a6f4a3f0d8963165ac4a6a6259d95118288020  vdd_settings.xml
+
+Tools:
+  devcon.exe is from VDD Control 25.7.23 dependencies and is Microsoft-signed.
+  It is used only by this test kit.

@@ -1,0 +1,49 @@
+SpanScreen 跨屏 v6.0.0
+==================================
+日期：2026-12-08
+
+一、这是什么
+SpanScreen 跨屏是一个局域网远程协助 + 扩展屏幕工具，单 exe、双身份：
+· 让别人连我：启动协助服务，把地址和密码发给对方。
+· 我连别人：填对方地址和密码，直接连接。
+· 扩展屏：在对方允许后，把对方电脑当作本机第二块显示器。
+
+二、启动
+双击 SpanScreen.exe 打开工作台：
+· 远程协助他人：在右侧填地址和密码，点「连接」。
+· 允许远程协助：点左侧「启动协助」，Windows 会弹一次管理员授权；
+  授权后显示地址、密码和有效期。
+· 关闭工作台只会缩到托盘；要完全退出，用设置里的「退出程序」或托盘菜单「退出」。
+
+三、连接与常用设备
+1. 地址格式 IP:端口，默认端口 16000。
+2. 首次连接核对证书指纹；指纹变化会要求确认。
+3. 常用设备支持「连接 / 切换到窗口 / 重试」、双击直连、在线/离线筛选和排序。
+4. 粘贴对方发来的连接信息可自动填地址、密码、有效期；支持 spanscreen://（兼容旧 newlanvnc://）。
+
+四、远程控制窗
+· 顶部工具栏：视图、缩放、键盘、剪贴板、Ctrl+Alt+Del、聊天、快捷启动、模式、全屏、更多、断开。
+· 左下胶囊：TLS / FPS / 带宽 / 视图；点开看分辨率、编码和证书指纹。
+· 「更多」里有刷新画面、画质（高清/流畅）、连接信息和快捷键。
+· 「断开」有二次确认；直接关远程窗口仍是一键关闭。
+· 副屏只读支持在缩略桌面上拖动框选区域。
+
+五、许可与源码
+本项目按 GNU GPL version 2（GPL-2.0-only）发布。
+被控端引擎基于 TightVNC Server 2.8.88（GPL-2.0）修改，修改文件为
+tvnserver-app/NamingDefs.cpp 和 rfb/RfbKeySym.h；完整对应源码见
+src/agent/engine-src/tightvnc-2.8.88-newlanvnc-src.zip。
+虚拟显示驱动来自 Virtual-Display-Driver 24.12.24（MIT），许可见
+src/viewer/vendor/vdd-24.12.24-x64/LICENSE.txt 与 NOTICE.txt。
+完整说明见仓库根目录 README.md、LICENSE、THIRD-PARTY-NOTICES.md。
+
+六、兼容性
+为兼容已安装服务和数据，内部仍沿用 NewLanVncEngine / NewLanVncTunnel 服务名、
+Software\NewLanVNC 注册表和 %ProgramData%\NewLanVNC 等目录；这些名字与内嵌引擎绑定，
+不在 C# 侧单独修改。
+
+七、限制
+· 仅支持 64 位 Windows 10/11。
+· 明文 VNC（RealVNC Server）不加密，仅限可信内网。
+· 虚拟显示驱动为 SignPath 签名，非 WHQL；部分企业安全软件可能拦截。
+· 本项目未附带代码签名证书，正式分发前请自行签名并做安全评估。

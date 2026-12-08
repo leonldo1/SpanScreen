@@ -1,0 +1,42 @@
+# Build output
+**/dist/
+**/bin/
+**/obj/
+**/Release/
+**/Debug/
+.vs/
+
+# Tool/session metadata
+.mimosa/
+.zcode/
+.screenshots/
+**/__pycache__/
+*.pyc
+debug.log
+tmp_*
+*.user
+docs/使用说明/build/captures/
+docs/使用说明/build/preview/
+
+# Intermediate build artifacts
+*.pdb
+*.iobj
+*.ipdb
+*.obj
+*.lib
+*.exp
+*.bak
+*.sysdpi.bak
+
+# Native probe products (keep required vendor DLL/EXE)
+src/viewer/tests/dxgi_probe/*.exe
+src/viewer/tests/dxgi_probe/*.obj
+src/viewer/tests/dxgi_probe/*.lib
+src/viewer/tests/dxgi_probe/*.exp
+
+# Secrets / signing
+*.pfx
+*.key
+*.snk
+*.cer
+*.crt

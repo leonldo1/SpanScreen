@@ -1,0 +1,34 @@
+NewLAN-VNC 对 TightVNC 2.8.88 的修改说明
+
+基准源码：TightVNC 2.8.88 GPL 源码包（https://www.tightvnc.com/download/2.8.88/tightvnc-2.8.88-src-gpl.zip）
+
+修改文件：
+  tvnserver-app/NamingDefs.cpp
+  rfb/RfbKeySym.h（新增 #include <string>，用于 VS2022 v143 编译）
+
+修改内容（仅命名空间隔离，不改变 RFB 协议与屏幕采集行为）：
+  - 服务名：tvnserver -> NewLanVncEngine
+  - 服务显示名：TightVNC Server -> NewLAN-VNC Engine
+  - 注册表配置路径：Software\TightVNC\Server -> Software\NewLanVNC\Engine
+  - 反向连接历史：Software\TightVNC\Control\... -> Software\NewLanVNC\Control\...
+  - 默认计算机名：TightVNC -> NewLAN-VNC
+  - 全局事件/互斥量/命名管道/窗口类/日志名等增加 NewLanVnc 前缀，避免与官方 TightVNC 冲突
+  - 剪贴板消息窗口类：NewLanVNC.Clipboard.MessageWindow
+  - Hook 加载窗口类：NewLanVncHookLoaderWindowClass
+
+构建方式（在源码根目录）：
+  编译器：VS 2022 Build Tools 的 v141 工具集（MSVC 14.16.27023）
+  SDK：Windows 8.1 SDK（D:\BuildTools\Windows Kits\8.1）+ UCRT 10.0.26100
+  静态 CRT（/MT），最终 PE 子系统版本 6.00，可运行于 Windows 7 SP1 及以上。
+
+  msbuild tvnserver\tvnserver.vcxproj /p:Configuration=Release /p:Platform=x64 ^
+    /p:PlatformToolset=v141 /p:VCToolsVersion=14.16.27023 ^
+    /p:WindowsTargetPlatformVersion=8.1 /p:TargetUniversalCRTVersion=10.0.26100.0
+  msbuild tvnserver\tvnserver.vcxproj /p:Configuration=Release /p:Platform=Win32 ^
+    /p:PlatformToolset=v141 /p:VCToolsVersion=14.16.27023 ^
+    /p:WindowsTargetPlatformVersion=8.1 /p:TargetUniversalCRTVersion=10.0.26100.0
+  msbuild hookldr\hookldr.vcxproj（同上参数，x64 与 Win32 各一次）
+
+产物与哈希见发布包中的 SOURCE-OFFER.txt 及交接文档。
+
+本修改版同样按 GNU GPL v2 发布，完整对应源码即本压缩包。
