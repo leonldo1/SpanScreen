@@ -31,6 +31,7 @@ namespace NewLanVncViewer
         byte[] output = new byte[64 * 1024];
         int outputLen;
         int outputPos;
+        public int LastOutputLength { get { return outputLen; } }
         long basePos;
         int maxOut;
         bool finished;

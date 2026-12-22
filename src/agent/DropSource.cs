@@ -55,7 +55,8 @@ namespace NewLanVnc
                 CancelReason = "拖放超时（" + (timeoutMs / 1000) + " 秒）";
                 return DRAGDROP_S_CANCEL;
             }
-            return S_OK;
+            // OLE asks the source, not the target, when to commit a drop.
+            return (keys & 1u) == 0 ? DRAGDROP_S_DROP : S_OK;
         }
 
         public int GiveFeedback(uint effect)
@@ -133,7 +134,12 @@ namespace NewLanVnc
             keybd_event(VK_ESCAPE, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
         }
 
-        /// <summary>返回 0 表示拖放正常结束（effect 说明目标是否接受）；负值表示 HRESULT 失败。</summary>
+        public static bool Copied(int hr, uint effect)
+        {
+            return hr == TimeoutDropSource.DRAGDROP_S_DROP && (effect & DROPEFFECT_COPY) != 0;
+        }
+
+        /// <summary>保留 OLE 的原始 HRESULT 和目标选择的 effect。</summary>
         public static int Do(System.Windows.Forms.DataObject data, TimeoutDropSource source, out uint effect)
         {
             IntPtr pData = IntPtr.Zero;

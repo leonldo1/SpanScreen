@@ -146,7 +146,19 @@ namespace NewLanVnc
             string path = Path.Combine(dataDir, "tunnel.pfx");
             bool legacy;
             X509Certificate2 cert = TryLoad(path, dataDir, out legacy);
-            if (cert != null && legacy) UpgradePassword(path, dataDir, cert);
+            if (cert != null && legacy)
+            {
+                if (UpgradePassword(path, dataDir, cert))
+                {
+                    // AG-04: 升级重导出成功后立即释放临时的可导出句柄，再以默认非导出标志重载。
+                    X509Certificate2 reloaded = LoadWith(path, PfxSecret.TryGet(dataDir), false);
+                    if (reloaded != null)
+                    {
+                        try { cert.Dispose(); } catch (Exception) { }
+                        cert = reloaded;
+                    }
+                }
+            }
             if (cert == null)
             {
                 Generate(path, dataDir);
@@ -161,46 +173,60 @@ namespace NewLanVnc
         {
             usedLegacy = false;
             if (!File.Exists(path)) return null;
-            X509Certificate2 cert = LoadWith(path, PfxSecret.TryGet(dataDir));
+            X509Certificate2 cert = LoadWith(path, PfxSecret.TryGet(dataDir), false);
             if (cert == null)
             {
-                cert = LoadWith(path, PfxSecret.Legacy);
+                // AG-04: 用旧硬编码口令加载时必须附带 Exportable，后续 UpgradePassword 才能重导出升级口令。
+                cert = LoadWith(path, PfxSecret.Legacy, true);
                 usedLegacy = cert != null;
             }
             return cert;
         }
 
-        static X509Certificate2 LoadWith(string path, string password)
+        static X509Certificate2 LoadWith(string path, string password, bool exportable)
         {
             if (password == null) return null;
+            X509Certificate2 cert = null;
             try
             {
                 if (!File.Exists(path)) return null;
-                X509Certificate2 cert = new X509Certificate2(path, password);
-                if (!cert.HasPrivateKey) return null;
-                if (cert.NotAfter <= DateTime.Now.AddDays(30)) return null;
+                X509KeyStorageFlags flags = exportable
+                    ? (X509KeyStorageFlags.Exportable | X509KeyStorageFlags.DefaultKeySet)
+                    : X509KeyStorageFlags.DefaultKeySet;
+                cert = new X509Certificate2(path, password, flags);
+                if (!cert.HasPrivateKey || cert.NotAfter <= DateTime.Now.AddDays(30))
+                {
+                    try { cert.Dispose(); } catch (Exception) { }
+                    return null;
+                }
                 return cert;
             }
-            catch (Exception) { return null; }
+            catch (Exception)
+            {
+                if (cert != null) { try { cert.Dispose(); } catch (Exception) { } }
+                return null;
+            }
         }
 
         /// <summary>旧包升级：证书不变（指纹不变），只把外层口令换成每机随机口令。</summary>
-        static void UpgradePassword(string path, string dataDir, X509Certificate2 cert)
+        static bool UpgradePassword(string path, string dataDir, X509Certificate2 cert)
         {
             try
             {
                 string secret = PfxSecret.GetOrCreate(dataDir);
-                if (secret == PfxSecret.Legacy) return;
+                if (secret == PfxSecret.Legacy) return false;
                 byte[] pfx = cert.Export(X509ContentType.Pfx, secret);
-                string tmp = path + ".tmp";
+                string tmp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
                 File.WriteAllBytes(tmp, pfx);
                 if (File.Exists(path)) File.Replace(tmp, path, null);
                 else File.Move(tmp, path);
                 Log.Info("tunnel.pfx 口令已升级为每机随机口令（证书与指纹不变）");
+                return true;
             }
             catch (Exception e)
             {
                 Log.Info("tunnel.pfx 口令升级失败（保持旧口令）: " + e.Message);
+                return false;
             }
         }
 
@@ -259,6 +285,33 @@ namespace NewLanVnc
         ClipboardHub clipboardHub;
         ChatHub chatHub;
         DisplayHub displayHub;
+        Collab.CollabHub collabHub;
+        AppShare.AppShareHub appShareHub;
+        Audio.AudioHostHub audioHub;
+        // P1-10: 跟踪当前已通过 VNC 密码认证的活跃远控会话数及活跃音频流，
+        // 严禁未认证哑连接占位，且所有 VNC 会话断开时同步切断全部音频通道。
+        int activeVncSessions;
+        readonly object audioStreamsLock = new object();
+        readonly List<Stream> activeAudioStreams = new List<Stream>();
+
+        void CloseAllAudioChannels()
+        {
+            List<Stream> snapshot;
+            lock (audioStreamsLock)
+            {
+                snapshot = new List<Stream>(activeAudioStreams);
+                activeAudioStreams.Clear();
+            }
+            for (int i = 0; i < snapshot.Count; i++)
+            {
+                try { snapshot[i].Close(); } catch (Exception) { }
+            }
+            Audio.AudioHostHub hub = audioHub;
+            if (hub != null)
+            {
+                try { hub.StopAll(); } catch (Exception) { }
+            }
+        }
 
         public bool IsRunning { get { return running; } }
 
@@ -280,6 +333,21 @@ namespace NewLanVnc
         public void SetDisplayHub(DisplayHub hub)
         {
             displayHub = hub;
+        }
+
+        public void SetCollabHub(Collab.CollabHub hub)
+        {
+            collabHub = hub;
+        }
+
+        public void SetAppShareHub(AppShare.AppShareHub hub)
+        {
+            appShareHub = hub;
+        }
+
+        public void SetAudioHub(Audio.AudioHostHub hub)
+        {
+            audioHub = hub;
         }
 
         /// <summary>证书 SHA-256 指纹（大写无分隔），用于主界面对外核对。</summary>
@@ -321,6 +389,7 @@ namespace NewLanVnc
             running = false;
             try { if (listener != null) listener.Stop(); } catch (Exception) { }
             listener = null;
+            CloseAllAudioChannels();
             lock (lk)
             {
                 foreach (TcpClient c in clients) { try { c.Close(); } catch (Exception) { } }
@@ -342,14 +411,19 @@ namespace NewLanVnc
                 }
                 lock (lk)
                 {
-                    if (clients.Count >= 16)
+                    // AG-18: 入锁后重检 running，防止与 Stop() 竞态漏入幽灵客户端。
+                    if (!running)
+                    {
+                        try { c.Close(); } catch (Exception) { }
+                        return;
+                    }
+                    // VN-03: v6 多功能并发（看屏+聊天+剪贴板+扩展屏+协同3路+应用共享2路+闪断重连）上调配额。
+                    if (clients.Count >= 48)
                     {
                         try { c.Close(); } catch (Exception) { }
                         Log.Info("tls reject: too many connections");
                         continue;
                     }
-                    // 单来源 IP 的并发上限：一个控制端最多占 3 条（看屏/聊天/剪贴板），
-                    // 8 条够两台同时使用；防止异常慢连接把全局 16 个槽位占满。
                     string ip = null;
                     try
                     {
@@ -369,7 +443,7 @@ namespace NewLanVnc
                             }
                             catch (Exception) { }
                         }
-                        if (same >= 8)
+                        if (same >= 24)
                         {
                             try { c.Close(); } catch (Exception) { }
                             Log.Info("tls reject: too many connections from " + ip);
@@ -404,6 +478,8 @@ namespace NewLanVnc
                 }
 
                 client.NoDelay = true;
+                // VN-01: 开启 TCP KeepAlive（10s 空闲 / 3s 探测），防止半开死连接永久占死 ChatHub/AppShare 单槽。
+                EnableTcpKeepAlive(client.Client);
                 client.ReceiveTimeout = 15000;
 
                 using (SslStream ssl = new SslStream(client.GetStream(), false))
@@ -420,7 +496,8 @@ namespace NewLanVnc
 
                     if (sni == "nlv2-clip2.local")
                     {
-                        if (!AuthenticateChannel(counted, "clip")) { AuthGuard.Fail(ip, "clip"); return; }
+                        int auth = AuthenticateChannel(counted, "clip");
+                        if (auth != 1) { if (auth == 0) AuthGuard.Fail(ip, "clip"); return; }
                         AuthGuard.Success(ip);
                         // 兜底：发送已移到独立线程 + 有界队列，这里再给"对端活着但不读"设上限，
                         // 避免那条线程永久卡在一个 20MB 的图片帧上。超时后写失败即断开连接。
@@ -435,7 +512,8 @@ namespace NewLanVnc
                     }
                     if (sni == "nlv2-chat.local")
                     {
-                        if (!AuthenticateChannel(counted, "chat")) { AuthGuard.Fail(ip, "chat"); return; }
+                        int auth = AuthenticateChannel(counted, "chat");
+                        if (auth != 1) { if (auth == 0) AuthGuard.Fail(ip, "chat"); return; }
                         AuthGuard.Success(ip);
                         if (chatHub != null)
                         {
@@ -454,7 +532,8 @@ namespace NewLanVnc
                     }
                     if (sni == "nlv2-display.local")
                     {
-                        if (!AuthenticateChannel(counted, "display")) { AuthGuard.Fail(ip, "display"); return; }
+                        int auth = AuthenticateChannel(counted, "display");
+                        if (auth != 1) { if (auth == 0) AuthGuard.Fail(ip, "display"); return; }
                         AuthGuard.Success(ip);
                         if (displayHub != null)
                         {
@@ -466,13 +545,114 @@ namespace NewLanVnc
                         if (TryAgent(counted, 3)) return;
                         throw new Exception("扩展屏通道不可用：用户会话助手未运行");
                     }
+                    if (sni == Collab.CollabProtocol.SniCtrl)
+                    {
+                        int auth = AuthenticateChannel(counted, "collab-ctrl");
+                        if (auth != 1) { if (auth == 0) AuthGuard.Fail(ip, "collab-ctrl"); return; }
+                        AuthGuard.Success(ip);
+                        if (collabHub != null)
+                        {
+                            collabHub.HandleControl(counted);
+                            return;
+                        }
+                        if (TryAgent(counted, Collab.CollabProtocol.AgentChannelCtrl)) return;
+                        throw new Exception("多屏协同通道不可用：用户会话助手未运行");
+                    }
+                    if (sni == Collab.CollabProtocol.SniVidAb)
+                    {
+                        int auth = AuthenticateChannel(counted, "collab-vid-ab");
+                        if (auth != 1) { if (auth == 0) AuthGuard.Fail(ip, "collab-vid-ab"); return; }
+                        AuthGuard.Success(ip);
+                        if (collabHub != null)
+                        {
+                            collabHub.HandleVideoStream(counted, true);
+                            return;
+                        }
+                        if (TryAgent(counted, Collab.CollabProtocol.AgentChannelVidAb)) return;
+                        throw new Exception("多屏协同视频通道不可用：用户会话助手未运行");
+                    }
+                    if (sni == Collab.CollabProtocol.SniVidBa)
+                    {
+                        int auth = AuthenticateChannel(counted, "collab-vid-ba");
+                        if (auth != 1) { if (auth == 0) AuthGuard.Fail(ip, "collab-vid-ba"); return; }
+                        AuthGuard.Success(ip);
+                        if (collabHub != null)
+                        {
+                            collabHub.HandleVideoStream(counted, false);
+                            return;
+                        }
+                        if (TryAgent(counted, Collab.CollabProtocol.AgentChannelVidBa)) return;
+                        throw new Exception("多屏协同视频通道不可用：用户会话助手未运行");
+                    }
+                    if (sni == AppShare.AppShareProtocol.SniCtrl)
+                    {
+                        int auth = AuthenticateChannel(counted, "appshare-ctrl");
+                        if (auth != 1) { if (auth == 0) AuthGuard.Fail(ip, "appshare-ctrl"); return; }
+                        AuthGuard.Success(ip);
+                        if (appShareHub != null)
+                        {
+                            appShareHub.HandleControl(counted);
+                            return;
+                        }
+                        if (TryAgent(counted, AppShare.AppShareProtocol.AgentChannelCtrl)) return;
+                        throw new Exception("应用共享通道不可用：用户会话助手未运行");
+                    }
+                    if (sni == AppShare.AppShareProtocol.SniVid)
+                    {
+                        int auth = AuthenticateChannel(counted, "appshare-vid");
+                        if (auth != 1) { if (auth == 0) AuthGuard.Fail(ip, "appshare-vid"); return; }
+                        AuthGuard.Success(ip);
+                        if (appShareHub != null)
+                        {
+                            appShareHub.HandleVideo(counted);
+                            return;
+                        }
+                        if (TryAgent(counted, AppShare.AppShareProtocol.AgentChannelVid)) return;
+                        throw new Exception("应用共享视频通道不可用：用户会话助手未运行");
+                    }
+                    if (sni == Audio.AudioProtocol.Sni)
+                    {
+                        int auth = AuthenticateChannel(counted, "audio");
+                        if (auth != 1) { if (auth == 0) AuthGuard.Fail(ip, "audio"); return; }
+                        AuthGuard.Success(ip);
+                        // P1-10: 必须存在至少一个已通过 VNC 密码认证的活跃远控会话，且登记流供 VNC 全断开时即时切断
+                        bool allowed = false;
+                        lock (audioStreamsLock)
+                        {
+                            if (Interlocked.CompareExchange(ref activeVncSessions, 0, 0) > 0)
+                            {
+                                activeAudioStreams.Add(counted);
+                                allowed = true;
+                            }
+                        }
+                        if (!allowed)
+                        {
+                            Log.Audit("audio_blocked_no_active_vnc", "ip", ip);
+                            return;
+                        }
+                        try
+                        {
+                            if (audioHub != null)
+                            {
+                                audioHub.Handle(counted);
+                                return;
+                            }
+                            if (TryAgent(counted, Audio.AudioProtocol.AgentChannel)) return;
+                            throw new Exception("远程音频通道不可用：用户会话助手未运行");
+                        }
+                        finally
+                        {
+                            lock (audioStreamsLock) activeAudioStreams.Remove(counted);
+                        }
+                    }
                     if (sni == "nlv2-sas.local")
                     {
                         bool sasOk;
+                        bool viewOnlyRejected = false;
                         try { counted.ReadTimeout = 10000; } catch (Exception) { }
-                        try { sasOk = SasChannel.Handle(counted, passwordProvider); }
+                        try { sasOk = SasChannel.Handle(counted, passwordProvider, out viewOnlyRejected); }
                         finally { try { counted.ReadTimeout = Timeout.Infinite; } catch (Exception) { } }
-                        if (!sasOk) AuthGuard.Fail(ip, "sas");
+                        if (!sasOk) { if (!viewOnlyRejected) AuthGuard.Fail(ip, "sas"); }
                         else AuthGuard.Success(ip);
                         return;
                     }
@@ -481,9 +661,29 @@ namespace NewLanVnc
                     upstream = new TcpClient();
                     upstream.NoDelay = true;
                     upstream.Connect(IPAddress.Loopback, vncPort);
-                    RfbAuthTap tap = new RfbAuthTap(ip);
+                    // AG-03 / P1-10: 双向旁路捕获客户端版本与引擎认证结果；
+                    // 仅在 VNC 密码认证通过（SecurityResult == 0）后才计入 activeVncSessions，
+                    // 防止未认证哑连接占位解锁音频，且全部 VNC 断开时同步切断活跃音频通道。
+                    int vncAuthed = 0;
+                    RfbAuthTap tap = new RfbAuthTap(ip, delegate
+                    {
+                        if (Interlocked.Exchange(ref vncAuthed, 1) == 0)
+                            Interlocked.Increment(ref activeVncSessions);
+                    });
+                    TapStream clientRead = new TapStream(counted, tap.OnClientBytes);
                     TapStream engineRead = new TapStream(upstream.GetStream(), tap.OnServerBytes);
-                    TunnelPump.TwoWay(counted, engineRead);
+                    try
+                    {
+                        TunnelPump.TwoWay(clientRead, engineRead);
+                    }
+                    finally
+                    {
+                        if (Interlocked.Exchange(ref vncAuthed, 0) == 1)
+                        {
+                            if (Interlocked.Decrement(ref activeVncSessions) <= 0)
+                                CloseAllAudioChannels();
+                        }
+                    }
                 }
             }
             catch (Exception e)
@@ -507,8 +707,23 @@ namespace NewLanVnc
             }
         }
 
-        /// <summary>在服务端完成 VNC 挑战应答；控制器协议保持不变。</summary>
-        bool AuthenticateChannel(Stream s, string channel)
+        static void EnableTcpKeepAlive(Socket sock)
+        {
+            try
+            {
+                byte[] vals = new byte[12];
+                BitConverter.GetBytes((uint)1).CopyTo(vals, 0);      // onoff = 1
+                BitConverter.GetBytes((uint)10000).CopyTo(vals, 4);  // keepalivetime = 10s
+                BitConverter.GetBytes((uint)3000).CopyTo(vals, 8);   // keepaliveinterval = 3s
+                sock.IOControl(IOControlCode.KeepAliveValues, vals, null);
+            }
+            catch (Exception) { }
+        }
+
+        /// <summary>
+        /// 在服务端完成 VNC 挑战应答；返回 1=主密码通过，0=认证失败，2=历史仅查看密码（拒连但不计入 AuthGuard 封禁）。
+        /// </summary>
+        int AuthenticateChannel(Stream s, string channel)
         {
             try { s.ReadTimeout = 10000; } catch (Exception) { }
             try
@@ -521,23 +736,43 @@ namespace NewLanVnc
                 if (ChatFrames.ReadExact(s, response, 0, 16) < 16)
                 {
                     Log.Info(channel + " auth: short response");
-                    return false;
+                    return 0;
                 }
                 string pw = passwordProvider != null ? passwordProvider() : null;
-                if (string.IsNullOrEmpty(pw)) { s.WriteByte(1); s.Flush(); return false; }
+                if (string.IsNullOrEmpty(pw)) { s.WriteByte(1); s.Flush(); return 0; }
                 byte[] expected = VncCrypto.RfbResponse(pw, challenge);
                 int diff = 0;
                 for (int i = 0; i < 16; i++) diff |= expected[i] ^ response[i];
-                if (diff != 0) { s.WriteByte(1); s.Flush(); return false; }
+                if (diff != 0)
+                {
+                    // AG-03: 历史仅查看密码尝试连接扩展通道时礼貌拒绝，避免误触发 300s IP 封禁。
+                    string vo = RegStore.ReadEffectiveViewOnlyPassword();
+                    if (!string.IsNullOrEmpty(vo))
+                    {
+                        byte[] voExp = VncCrypto.RfbResponse(vo, challenge);
+                        int voDiff = 0;
+                        for (int i = 0; i < 16; i++) voDiff |= voExp[i] ^ response[i];
+                        if (voDiff == 0)
+                        {
+                            s.WriteByte(1);
+                            s.Flush();
+                            Log.Info(channel + " auth: view-only rejected (no ban)");
+                            return 2;
+                        }
+                    }
+                    s.WriteByte(1);
+                    s.Flush();
+                    return 0;
+                }
                 s.WriteByte(0);
                 s.Flush();
                 Log.Info(channel + " auth: ok");
-                return true;
+                return 1;
             }
             catch (Exception e)
             {
                 Log.Info(channel + " auth: " + e.Message);
-                return false;
+                return 0;
             }
             finally
             {
@@ -687,7 +922,9 @@ namespace NewLanVnc
             try
             {
                 Socket sock = client.Client;
-                byte[] buf = new byte[4096];
+                // AG-06: 扩大 Peek 缓冲至 16KB，半包字节数未增长时休眠退避，杜绝未认证连接 100% 忙等烧核。
+                byte[] buf = new byte[16384];
+                int lastN = 0;
                 DateTime end = DateTime.Now.AddMilliseconds(1500);
                 while (DateTime.Now < end)
                 {
@@ -696,6 +933,9 @@ namespace NewLanVnc
                     if (n <= 0) return "";
                     string sni = ParseSni(buf, n);
                     if (sni != null) return sni;
+                    if (n >= buf.Length) return "";
+                    if (n == lastN) Thread.Sleep(15);
+                    else lastN = n;
                 }
                 return "";
             }
@@ -814,10 +1054,15 @@ namespace NewLanVnc
 
         public static void Success(string ip)
         {
+            // P2-02: 认证成功不再直接清零 Fails 计数（防止用已知只读密码反复清零主密码爆破计数）；
+            // 失败计数严格按 FailWindowSeconds 时间窗自然衰减。
+        }
+
+        internal static void ResetForTest(string ip)
+        {
             lock (lk)
             {
-                Entry e;
-                if (map.TryGetValue(ip, out e)) e.Fails = 0;
+                map.Remove(ip);
             }
         }
 
@@ -912,16 +1157,21 @@ namespace NewLanVnc
     }
 
     /// <summary>
-    /// 旁路解析引擎的 RFB 认证结果：按 3.8（或 3.3）服务端握手顺序读到 4 字节
-    /// SecurityResult，非 0 时记一次认证失败，供 AuthGuard 按 IP 限速。
+    /// 旁路解析引擎的 RFB 认证结果：双向解析服务端/客户端协商版本（覆盖 RFB 3.3 / 3.7 / 3.8），
+    /// 读到 4 字节 SecurityResult，非 0 时记一次认证失败，供 AuthGuard 按 IP 限速。
     /// </summary>
     internal sealed class RfbAuthTap
     {
         readonly string ip;
+        readonly Action onAuthSuccess;
         readonly object lk = new object();
         readonly byte[] version = new byte[12];
         int versionLen;
-        int state; // 0 version, 1 type count, 2 types, 3 challenge, 4 result, 5 done
+        bool serverIs33;
+        readonly byte[] clientVersion = new byte[12];
+        int clientVersionLen;
+        bool clientIs33;
+        int state; // 0 server-ver, 7 wait-negotiated, 1 type-count(3.7/3.8), 2 types, 6 secType(3.3), 3 challenge, 4 result, 5 done
         int typeCount;
         int typeRead;
         bool hasVncAuth;
@@ -930,9 +1180,35 @@ namespace NewLanVnc
         readonly byte[] result = new byte[4];
         int resultRead;
 
-        public RfbAuthTap(string ip)
+        public RfbAuthTap(string ip, Action onAuthSuccess = null)
         {
             this.ip = ip;
+            this.onAuthSuccess = onAuthSuccess;
+        }
+
+        static bool IsLegacy33(byte[] ver)
+        {
+            if (ver == null || ver.Length < 12) return false;
+            if (ver[0] != 'R' || ver[1] != 'F' || ver[2] != 'B' || ver[3] != ' ') return false;
+            int major, minor;
+            string majStr = Encoding.ASCII.GetString(ver, 4, 3);
+            string minStr = Encoding.ASCII.GetString(ver, 8, 3);
+            if (!int.TryParse(majStr, out major) || !int.TryParse(minStr, out minor)) return false;
+            return major < 3 || (major == 3 && minor < 7);
+        }
+
+        /// <summary>AG-03: 解析客户端回传的 12 字节协议版本，防止用 RFB 003.003 绕过 AuthGuard。</summary>
+        public void OnClientBytes(byte[] buffer, int offset, int count)
+        {
+            lock (lk)
+            {
+                if (clientVersionLen >= 12 || count <= 0) return;
+                int take = Math.Min(count, 12 - clientVersionLen);
+                Buffer.BlockCopy(buffer, offset, clientVersion, clientVersionLen, take);
+                clientVersionLen += take;
+                if (clientVersionLen == 12)
+                    clientIs33 = IsLegacy33(clientVersion);
+            }
         }
 
         public void OnServerBytes(byte[] buffer, int offset, int count)
@@ -951,21 +1227,23 @@ namespace NewLanVnc
                         p += take;
                         if (versionLen == 12)
                         {
-                            // RFB 003.003 没有 security types 列表，但版本后仍有一个 4 字节
-                            // security-type（u32）。以前直接跳到挑战状态，会把这 4 字节当挑战开头，
-                            // 结果把老客户端的成功认证记成失败（累计 AuthGuard 锁定）。
-                            bool old = version[4] == '0' && version[5] == '0' && version[6] == '3'
-                                && version[8] == '0' && version[9] == '0' && version[10] == '3';
-                            state = old ? 6 : 1;
+                            serverIs33 = IsLegacy33(version);
+                            state = 7;
                             typeRead = 0;
                         }
+                    }
+                    else if (state == 7)
+                    {
+                        // 服务端只有在收到客户端 12 字节版本后才发安全类型；此时 clientIs33 已确定。
+                        state = (serverIs33 || clientIs33) ? 6 : 1;
+                        typeRead = 0;
                     }
                     else if (state == 1)
                     {
                         typeCount = buffer[p++];
                         typeRead = 0;
                         hasVncAuth = false;
-                        state = 2;
+                        state = typeCount == 0 ? 5 : 2;
                     }
                     else if (state == 2)
                     {
@@ -974,7 +1252,7 @@ namespace NewLanVnc
                             if (buffer[p++] == 2) hasVncAuth = true;
                             typeRead++;
                         }
-                        if (typeRead >= typeCount) state = hasVncAuth ? 3 : 5;
+                        if (typeRead >= typeCount) { state = hasVncAuth ? 3 : 5; challengeRead = 0; }
                     }
                     else if (state == 6)
                     {
@@ -986,6 +1264,7 @@ namespace NewLanVnc
                         {
                             int v = (secType[0] << 24) | (secType[1] << 16) | (secType[2] << 8) | secType[3];
                             state = v == 2 ? 3 : 5;   // 只有 VNC 认证(2)才有后续 16 字节挑战
+                            challengeRead = 0;
                         }
                     }
                     else if (state == 3)
@@ -993,7 +1272,7 @@ namespace NewLanVnc
                         int take = Math.Min(end - p, 16 - challengeRead);
                         challengeRead += take;
                         p += take;
-                        if (challengeRead == 16) state = 4;
+                        if (challengeRead == 16) { state = 4; resultRead = 0; }
                     }
                     else if (state == 4)
                     {
@@ -1005,7 +1284,12 @@ namespace NewLanVnc
                         {
                             state = 5;
                             int v = (result[0] << 24) | (result[1] << 16) | (result[2] << 8) | result[3];
-                            if (v == 0) AuthGuard.Success(ip);
+                            if (v == 0)
+                            {
+                                AuthGuard.Success(ip);
+                                Action okCb = onAuthSuccess;
+                                if (okCb != null) { try { okCb(); } catch (Exception) { } }
+                            }
                             else AuthGuard.Fail(ip, "vnc");
                         }
                     }

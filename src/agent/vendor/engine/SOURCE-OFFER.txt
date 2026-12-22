@@ -1,10 +1,11 @@
 TightVNC Server 2.8.88 (GNU GPL version 2), modified for NewLAN-VNC.
 
-Modifications (functional names only; protocol and screen capture behavior unchanged):
+Modifications:
   - Windows service name: tvnserver -> NewLanVncEngine
   - Registry settings path: Software\TightVNC\Server -> Software\NewLanVNC\Engine
   - Unique mutex/pipe/window-class/event names prefixed with NewLanVnc
   - Reverse-connection history path moved under Software\NewLanVNC\Control
+  - UAC secure-desktop switch reliability fix (2.8.88-newlanvnc4): prevent exception escape in HookInstaller::~HookInstaller(), unhook all three screen hooks cleanly, terminate hung -desktopserver after 2s grace period on pipe disconnect, reduce ReconnectingChannel timeout from 60s to 10s
 
 The complete corresponding source code of this modified version is included
 in the release package:

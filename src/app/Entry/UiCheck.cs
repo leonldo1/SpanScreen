@@ -138,14 +138,27 @@ namespace NewLanVnc.Entry
                 root.UpdateLayout();
 
                 // 浅色 + 深色都过一遍（深色要重建画刷）。
-                Theme.Set(ThemeKind.Dark);
+                // UI-15: 仅在内存切换，绝不写入 HKCU 注册表污染用户主题偏好。
+                Theme.SetInMemory(ThemeKind.Dark);
                 root.Measure(new Size(900, 600));
                 root.Arrange(new Rect(0, 0, 900, 600));
                 root.UpdateLayout();
-                Theme.Set(ThemeKind.System);
+                Theme.SetInMemory(ThemeKind.Light);
                 root.Measure(new Size(900, 600));
                 root.Arrange(new Rect(0, 0, 900, 600));
                 root.UpdateLayout();
+                // UI-09: 验证 Theme.TokenForArgb 支持浅→深、深→浅双向反查（UiKit.Rethemize 不再单向锁死）。
+                Theme.SetInMemory(ThemeKind.Dark);
+                Color darkBg = Theme.ColorOf("bg");
+                uint darkBgArgb = (uint)((darkBg.A << 24) | (darkBg.R << 16) | (darkBg.G << 8) | darkBg.B);
+                Theme.SetInMemory(ThemeKind.Light);
+                string backToken = Theme.TokenForArgb(darkBgArgb);
+                if (backToken != "bg")
+                {
+                    Write("UI_CHECK_FAIL dark-to-light rethemize lookup returned " + (backToken ?? "<null>"));
+                    return 1;
+                }
+                Theme.RestoreFromPreference();
 
                 Write("UI_CHECK_OK icons=" + CountIcons());
                 return 0;
@@ -154,6 +167,10 @@ namespace NewLanVnc.Entry
             {
                 Write("UI_CHECK_FAIL " + e);
                 return 1;
+            }
+            finally
+            {
+                try { Theme.RestoreFromPreference(); } catch (Exception) { }
             }
         }
 
@@ -252,15 +269,22 @@ namespace NewLanVnc.Entry
                         + " visible=" + w.DebugEmptyVisible);
                     return 1;
                 }
+                if (!w.DebugCopyInvalidPasswordBlocked())
+                {
+                    Write("WB_CHECK_FAIL invalid password copy was not blocked");
+                    return 1;
+                }
 
-                Theme.Set(ThemeKind.Dark);
+                // UI-15: 仅在内存切换，绝不写入 HKCU 注册表污染用户主题偏好。
+                Theme.SetInMemory(ThemeKind.Dark);
                 w.Measure(new Size(1040, 660));
                 w.Arrange(new Rect(0, 0, 1040, 660));
                 w.UpdateLayout();
-                Theme.Set(ThemeKind.System);
+                Theme.SetInMemory(ThemeKind.Light);
                 w.Measure(new Size(900, 600));
                 w.Arrange(new Rect(0, 0, 900, 600));
                 w.UpdateLayout();
+                Theme.RestoreFromPreference();
                 Write("WB_CHECK_OK");
                 return 0;
             }
@@ -268,6 +292,10 @@ namespace NewLanVnc.Entry
             {
                 Write("WB_CHECK_FAIL " + e);
                 return 1;
+            }
+            finally
+            {
+                try { Theme.RestoreFromPreference(); } catch (Exception) { }
             }
         }
 
@@ -289,7 +317,7 @@ namespace NewLanVnc.Entry
             try
             {
                 Theme.Install();
-                Theme.Set(Environment.GetEnvironmentVariable("NLV_DOC_DARK") == "1"
+                Theme.SetInMemory(Environment.GetEnvironmentVariable("NLV_DOC_DARK") == "1"
                     ? ThemeKind.Dark : ThemeKind.Light);
                 if (string.IsNullOrEmpty(outDir))
                     outDir = System.IO.Path.Combine(
@@ -334,6 +362,10 @@ namespace NewLanVnc.Entry
             {
                 Write("SUB_CHECK_FAIL " + e);
                 return 1;
+            }
+            finally
+            {
+                try { Theme.RestoreFromPreference(); } catch (Exception) { }
             }
         }
 
@@ -428,6 +460,26 @@ namespace NewLanVnc.Entry
                         Write("VIEWER_CHECK_FAIL bottom layers overlap");
                         return 1;
                     }
+                    // 工具栏展开时，左右两侧空白处不能被 topBar / toolbarScroll 拦截点击。
+                    if (!window.DebugTopBarSideHitTestPassesThrough())
+                    {
+                        Write("VIEWER_CHECK_FAIL topBar side area blocked mouse hit-test");
+                        return 1;
+                    }
+                    // 拖动底部左右状态胶囊松手不得误触发单击（含同步 LostMouseCapture 场景）。
+                    string dragRes = window.DebugTestOverlayDragDoesNotClick();
+                    if (dragRes != "OK")
+                    {
+                        Write("VIEWER_CHECK_FAIL overlay drag: " + dragRes);
+                        return 1;
+                    }
+                    // 批量拖放按文件 ID 追踪：首项回执不提前解锁，末项未确认/失败不误报整批成功。
+                    string batchRes = window.DebugTestBatchDropStateMachine();
+                    if (batchRes != "OK")
+                    {
+                        Write("VIEWER_CHECK_FAIL batch drop: " + batchRes);
+                        return 1;
+                    }
                     // 回归 F12：新格式 b0 不剥目录，旧格式（无标记）按含根目录处理。
                     string zipNew = NewLanVncViewer.ViewerWindow.DebugPullZipName(
                         "nlv5_pull_Project_b0_1a2b3c4d.zip");
@@ -488,8 +540,8 @@ namespace NewLanVnc.Entry
                 t.Tick += delegate(object s, EventArgs e)
                 {
                     step++;
-                    if (step == 1) Theme.Set(ThemeKind.Dark);
-                    else if (step == 2) Theme.Set(ThemeKind.System);
+                    if (step == 1) Theme.SetInMemory(ThemeKind.Dark);
+                    else if (step == 2) Theme.RestoreFromPreference();
                     else
                     {
                         t.Stop();
@@ -516,6 +568,7 @@ namespace NewLanVnc.Entry
             }
             finally
             {
+                try { Theme.RestoreFromPreference(); } catch (Exception) { }
                 try { if (window != null) window.Close(); } catch (Exception) { }
                 try { if (client != null) client.Dispose(); } catch (Exception) { }
                 try { engine.Stop(); } catch (Exception) { }
@@ -529,11 +582,11 @@ namespace NewLanVnc.Entry
             {
                 string nl = Environment.NewLine;
                 string human = "SpanScreen 远程协助" + nl
-                    + "地址：10.2.2.7:16000" + nl
+                    + "地址：10.0.0.7:16000" + nl
                     + "密码：ZrLRq9VK" + nl
                     + "有效期：剩余 6 天 23 小时";
-                string uri = "spanscreen://connect?addr=10.2.2.7%3A16000&pw=ZrLRq9VK&exp=x";
-                string legacyUri = "newlanvnc://connect?addr=10.2.2.7%3A16000&pw=ZrLRq9VK&exp=x";
+                string uri = "spanscreen://connect?addr=10.0.0.7%3A16000&pw=ZrLRq9VK&exp=x";
+                string legacyUri = "newlanvnc://connect?addr=10.0.0.7%3A16000&pw=ZrLRq9VK&exp=x";
                 string a1, p1, e1, a2, p2, e2, a3, p3, e3;
                 bool ok1 = NewLanVncViewer.InviteParser.TryParse(human, out a1, out p1, out e1);
                 bool ok2 = NewLanVncViewer.InviteParser.TryParse(uri, out a2, out p2, out e2);
@@ -543,14 +596,89 @@ namespace NewLanVnc.Entry
                 string na, np, ne;
                 bool noFalsePositive = !NewLanVncViewer.InviteParser.TryParse(chat, out na, out np, out ne);
 
+                bool selfByPort = NewLanVncViewer.InviteParser.IsSelfInvite(
+                    "10.0.0.30:16000", "Abcd1234",
+                    new string[] { "10.0.0.30" }, new int[] { 16000 }, "OtherPw9");
+                bool selfByPw = NewLanVncViewer.InviteParser.IsSelfInvite(
+                    "10.0.0.30:16001", "ZrLRq9VK",
+                    new string[] { "10.0.0.30" }, new int[] { 16000 }, "ZrLRq9VK");
+                bool notSelfPeer = !NewLanVncViewer.InviteParser.IsSelfInvite(
+                    "10.0.0.31:16000", "ZrLRq9VK",
+                    new string[] { "10.0.0.30" }, new int[] { 16000 }, "ZrLRq9VK");
+                bool notSelfSmoke = !NewLanVncViewer.InviteParser.IsSelfInvite(
+                    "127.0.0.1:1", "Smoke123",
+                    new string[] { "10.0.0.30" }, new int[] { 16000 }, "ZrLRq9VK");
+
+                string uncNorm, qNorm, qErr;
+                bool uncOk = NewLanVnc.ShellLauncher.TryNormalizeUncServerRoot("\\\\fileserver", out uncNorm)
+                    && uncNorm == "\\\\fileserver"
+                    && NewLanVnc.ShellLauncher.TryNormalizeUncServerRoot("\\\\fileserver\\", out uncNorm)
+                    && uncNorm == "\\\\fileserver"
+                    && !NewLanVnc.ShellLauncher.TryNormalizeUncServerRoot("\\\\fileserver /select,calc", out uncNorm)
+                    && !NewLanVnc.ShellLauncher.TryNormalizeUncServerRoot("\\\\fileserver\\share", out uncNorm);
+                bool quickFolderOk = NewLanVncViewer.QuickActionDialog.ValidateFolderTarget("\\\\fileserver", out qNorm, out qErr)
+                    && qNorm == "\\\\fileserver"
+                    && NewLanVncViewer.QuickActionDialog.ValidateFolderTarget("\\\\fileserver\\pub", out qNorm, out qErr)
+                    && !NewLanVncViewer.QuickActionDialog.ValidateFolderTarget("/select,calc.exe", out qNorm, out qErr)
+                    && !NewLanVncViewer.QuickActionDialog.ValidateFolderTarget("\\\\fileserver\"calc", out qNorm, out qErr);
+
+                // 光标防全白自检：模拟 5x5 全白 XOR I-beam（maskOpaque=0）应转为深色主干 + 1px 白描边；
+                // 正常黑白混合光标应保持原像素不变。
+                byte[] xorBeam = new byte[5 * 5 * 4];
+                for (int r = 1; r <= 3; r++)
+                {
+                    int off = (r * 5 + 2) * 4;
+                    xorBeam[off] = 255; xorBeam[off + 1] = 255; xorBeam[off + 2] = 255; xorBeam[off + 3] = 0;
+                }
+                bool xorOk = NewLanVncViewer.RfbClient.NormalizeCursorBgra(xorBeam, 5, 5, 0)
+                    && xorBeam[(2 * 5 + 2) * 4] == 20 && xorBeam[(2 * 5 + 2) * 4 + 3] == 255
+                    && xorBeam[(2 * 5 + 1) * 4] == 255 && xorBeam[(2 * 5 + 1) * 4 + 3] > 0;
+                byte[] normalCur = new byte[4 * 4 * 4];
+                normalCur[0] = 0; normalCur[1] = 0; normalCur[2] = 0; normalCur[3] = 255;
+                normalCur[4] = 255; normalCur[5] = 255; normalCur[6] = 255; normalCur[7] = 255;
+                bool normalOk = NewLanVncViewer.RfbClient.NormalizeCursorBgra(normalCur, 4, 4, 2)
+                    && normalCur[0] == 0 && normalCur[4] == 255 && normalCur[8 + 3] == 0;
+                bool cursorOk = xorOk && normalOk;
+
+                // UI-07 & UI-08: IPv6 邀请、前导 :/= 密码、纯符号密码、截断 URI 回退人读格式
+                string ipv6Human = "地址：[2001:db8::1]:16000" + nl + "密码：:abc1234";
+                string ia, ip, ie;
+                bool ipv6Ok = NewLanVncViewer.InviteParser.TryParse(ipv6Human, out ia, out ip, out ie)
+                    && ia == "[2001:db8::1]:16000" && ip == ":abc1234";
+
+                string symHuman = "地址：10.0.0.8:16000" + nl + "密码：!@#$%^&*";
+                string sa, sp, se;
+                bool symOk = NewLanVncViewer.InviteParser.TryParse(symHuman, out sa, out sp, out se)
+                    && sa == "10.0.0.8:16000" && sp == "!@#$%^&*";
+
+                string eqHuman = "地址：2001:db8::2" + nl + "密码：=1234567";
+                string ea, ep, ee;
+                bool eqOk = NewLanVncViewer.InviteParser.TryParse(eqHuman, out ea, out ep, out ee)
+                    && ea == "2001:db8::2" && ep == "=1234567";
+
+                string brokenUriWithHuman = "地址：10.0.0.9:16000" + nl + "密码：Abcd1234" + nl
+                    + "spanscreen://connect?addr=broken";
+                string ba, bp, be;
+                bool fallbackOk = NewLanVncViewer.InviteParser.TryParse(brokenUriWithHuman, out ba, out bp, out be)
+                    && ba == "10.0.0.9:16000" && bp == "Abcd1234";
+
+                string starsChat = "地址：10.0.0.9:16000" + nl + "密码：********";
+                bool starsBlocked = !NewLanVncViewer.InviteParser.TryParse(starsChat, out na, out np, out ne);
+
                 bool ok = ok1 && ok2 && ok3 && noFalsePositive
-                    && a1 == "10.2.2.7:16000" && p1 == "ZrLRq9VK"
-                    && a2 == "10.2.2.7:16000" && p2 == "ZrLRq9VK"
-                    && a3 == "10.2.2.7:16000" && p3 == "ZrLRq9VK";
+                    && ipv6Ok && symOk && eqOk && fallbackOk && starsBlocked
+                    && selfByPort && selfByPw && notSelfPeer && notSelfSmoke
+                    && uncOk && quickFolderOk && cursorOk
+                    && a1 == "10.0.0.7:16000" && p1 == "ZrLRq9VK"
+                    && a2 == "10.0.0.7:16000" && p2 == "ZrLRq9VK"
+                    && a3 == "10.0.0.7:16000" && p3 == "ZrLRq9VK";
                 Write(ok ? "INVITE_PARSE_OK" : ("INVITE_PARSE_FAIL human=" + ok1 + " " + a1 + "/" + p1
                     + " new=" + ok2 + " " + a2 + "/" + p2
                     + " legacy=" + ok3 + " " + a3 + "/" + p3
-                    + " noFalsePositive=" + noFalsePositive));
+                    + " ipv6=" + ipv6Ok + " sym=" + symOk + " eq=" + eqOk + " fallback=" + fallbackOk + " starsBlocked=" + starsBlocked
+                    + " noFalsePositive=" + noFalsePositive
+                    + " self=" + selfByPort + "/" + selfByPw + "/" + notSelfPeer + "/" + notSelfSmoke
+                    + " unc=" + uncOk + " quickFolder=" + quickFolderOk + " cursor=" + cursorOk));
                 return ok ? 0 : 1;
             }
             catch (Exception e)

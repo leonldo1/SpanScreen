@@ -52,6 +52,22 @@ namespace NewLanVnc
             }
         }
 
+        /// <summary>AG-03: 供网关校验历史只读密码（服务模式在 SYSTEM 下读 HKLM，兼容读 HKCU）。</summary>
+        public static string ReadEffectiveViewOnlyPassword()
+        {
+            try
+            {
+                using (RegistryKey k = Registry.LocalMachine.OpenSubKey(KeyPath))
+                {
+                    byte[] b = k == null ? null : k.GetValue("PasswordViewOnly") as byte[];
+                    if (b != null && b.Length == 8) return VncCrypto.Deobfuscate(b);
+                }
+            }
+            catch (Exception) { }
+            try { return ReadViewOnlyPassword(); }
+            catch (Exception) { return null; }
+        }
+
         public static void WriteViewOnlyPassword(string pw)
         {
             try
@@ -271,11 +287,62 @@ namespace NewLanVnc
             ProtectServiceKeys();
         }
 
-        /// <summary>HKLM 配置只允许 SYSTEM/Administrators 读写。</summary>
+        /// <summary>HKLM 配置只允许 SYSTEM/Administrators 读写；不含凭据的授权状态子键显式赋予普通用户只读权（P2-54）。</summary>
         static void ProtectServiceKeys()
         {
             ProtectKey(ServiceKeyPath);
             ProtectKey(KeyPath);
+            EnsurePublicReadConsentKeys();
+        }
+
+        /// <summary>
+        /// P2-54 / R3-02-1: Display / Collab / AppShare 子键仅存会话 ID、撤销时间戳与授权开关（不含密码/AgentToken），
+        /// 单独赋予 Authenticated Users 只读权（写权仍严格限 SYSTEM/Administrators），让普通用户工作台与 AgentHost
+        /// 能准确核对 HKLM ActiveSessionId 与 ConsentRevokedUtc。
+        /// </summary>
+        internal static void EnsurePublicReadConsentKeys()
+        {
+            string[] subKeys = new string[]
+            {
+                @"Software\NewLanVNC\Display",
+                @"Software\NewLanVNC\Collab",
+                @"Software\NewLanVNC\AppShare"
+            };
+            for (int i = 0; i < subKeys.Length; i++)
+                ProtectReadOnlyForUsersKey(subKeys[i]);
+        }
+
+        static void ProtectReadOnlyForUsersKey(string path)
+        {
+            try
+            {
+                using (RegistryKey key = Registry.LocalMachine.CreateSubKey(path))
+                {
+                    if (key == null) return;
+                }
+                using (RegistryKey key = Registry.LocalMachine.OpenSubKey(path,
+                    RegistryKeyPermissionCheck.ReadWriteSubTree,
+                    RegistryRights.ReadPermissions | RegistryRights.ChangePermissions))
+                {
+                    if (key == null) return;
+                    RegistrySecurity sec = new RegistrySecurity();
+                    sec.SetAccessRuleProtection(true, false);
+                    SecurityIdentifier system = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
+                    SecurityIdentifier admins = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
+                    SecurityIdentifier authUsers = new SecurityIdentifier(WellKnownSidType.AuthenticatedUserSid, null);
+                    sec.AddAccessRule(new RegistryAccessRule(system, RegistryRights.FullControl,
+                        InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                        PropagationFlags.None, AccessControlType.Allow));
+                    sec.AddAccessRule(new RegistryAccessRule(admins, RegistryRights.FullControl,
+                        InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                        PropagationFlags.None, AccessControlType.Allow));
+                    sec.AddAccessRule(new RegistryAccessRule(authUsers, RegistryRights.ReadKey,
+                        InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                        PropagationFlags.None, AccessControlType.Allow));
+                    key.SetAccessControl(sec);
+                }
+            }
+            catch (Exception e) { Log.Info("protect consent registry " + path + ": " + e.Message); }
         }
 
         static void ProtectKey(string path)

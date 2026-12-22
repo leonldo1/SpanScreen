@@ -6,35 +6,45 @@
 #include <wrl/client.h>
 #include <vector>
 #include <cstdio>
+#include <mutex>
 
 using Microsoft::WRL::ComPtr;
 
+static std::recursive_mutex g_decMutex;
 static bool g_comInit = false;
+static DWORD g_comInitTid = 0;
 static bool g_mfStarted = false;
 static ComPtr<IMFTransform> g_dec;
 static MFT_OUTPUT_STREAM_INFO g_outInfo = {};
 static int g_inW = 0, g_inH = 0;
 static int g_outW = 0, g_outH = 0;
+static int g_outStride = 0;
 static LONGLONG g_ts = 0;
 static std::vector<BYTE> g_nv12;
 
 extern "C" __declspec(dllexport) void NlvDecStop();
 
-// BT.709 limited range NV12 -> BGRA（与 A 端 BgraToNv12 的 709 矩阵一致）
-static void Nv12ToBgra(const BYTE* src, int w, int h, BYTE* dst)
+static void SafeRelease(IUnknown* p) { if (p) p->Release(); }
+
+// BT.709 limited range NV12 -> BGRA（DN-02: 支持真实行步幅 stride，修复 1366x768 等非 16/64 对齐宽度花屏）
+static void Nv12ToBgra(const BYTE* src, int stride, int w, int h, BYTE* dst)
 {
+    if (stride < w) stride = w;
     const BYTE* yp = src;
-    const BYTE* uv = src + (size_t)w * h;
+    const BYTE* uv = src + (size_t)stride * h;
     for (int y = 0; y < h; y++)
     {
-        const BYTE* yrow = yp + (size_t)y * w;
-        const BYTE* urow = uv + (size_t)(y / 2) * w;
+        const BYTE* yrow = yp + (size_t)y * stride;
+        const BYTE* urow = uv + (size_t)(y / 2) * stride;
         BYTE* d = dst + (size_t)y * w * 4;
         for (int x = 0; x < w; x++)
         {
             int c = (int)yrow[x] - 16;
-            int dcol = (int)urow[(x & ~1)] - 128;
-            int e = (int)urow[(x & ~1) + 1] - 128;
+            int ux = x & ~1;
+            if (ux + 1 >= stride) ux = stride - 2;
+            if (ux < 0) ux = 0;
+            int dcol = (int)urow[ux] - 128;
+            int e = (int)urow[ux + 1] - 128;
             int r = (298 * c + 459 * e + 128) >> 8;
             int g = (298 * c - 55 * dcol - 136 * e + 128) >> 8;
             int b = (298 * c + 541 * dcol + 128) >> 8;
@@ -46,10 +56,162 @@ static void Nv12ToBgra(const BYTE* src, int w, int h, BYTE* dst)
     }
 }
 
+static void RefreshOutputMediaType(IMFMediaType* mt)
+{
+    if (!mt) return;
+    UINT32 ow = 0, oh = 0;
+    MFGetAttributeSize(mt, MF_MT_FRAME_SIZE, &ow, &oh);
+    if (ow > 0 && oh > 0)
+    {
+        g_outW = (int)ow;
+        g_outH = (int)oh;
+    }
+    UINT32 rawStride = 0;
+    if (SUCCEEDED(mt->GetUINT32(MF_MT_DEFAULT_STRIDE, &rawStride)) && rawStride != 0)
+    {
+        int s = (int)(INT32)rawStride;
+        g_outStride = s < 0 ? -s : s;
+    }
+    else
+    {
+        g_outStride = g_outW;
+    }
+    if (g_outStride < g_outW) g_outStride = g_outW;
+    g_nv12.resize((size_t)g_outStride * g_outH * 3 / 2);
+}
+
+static int DrainOutputFrames(BYTE* out, int cap, int* outLen, int* outW, int* outH, bool* gotFrame)
+{
+    int lastRc = 1;
+    *gotFrame = false;
+    // DN-02: Drain up to 16 queued output frames until MF_E_TRANSFORM_NEED_MORE_INPUT so MFT never wedges on MF_E_NOTACCEPTING.
+    for (int iter = 0; iter < 16; iter++)
+    {
+        MFT_OUTPUT_DATA_BUFFER od = {};
+        od.dwStreamID = 0;
+        IMFMediaBuffer* ob = nullptr;
+        IMFSample* os = nullptr;
+        if (!(g_outInfo.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES))
+        {
+            DWORD minSz = (DWORD)((size_t)g_outStride * g_outH * 2);
+            DWORD allocSz = g_outInfo.cbSize > minSz ? g_outInfo.cbSize : minSz;
+            if (allocSz == 0) allocSz = 4 * 1024 * 1024;
+            if (FAILED(MFCreateMemoryBuffer(allocSz, &ob)) || !ob ||
+                FAILED(MFCreateSample(&os)) || !os)
+            {
+                SafeRelease(os);
+                SafeRelease(ob);
+                return -4;
+            }
+            os->AddBuffer(ob);
+            od.pSample = os;
+        }
+        DWORD st = 0;
+        HRESULT ohr = g_dec->ProcessOutput(0, 1, &od, &st);
+        if (ohr == MF_E_TRANSFORM_NEED_MORE_INPUT)
+        {
+            SafeRelease(od.pSample);
+            SafeRelease(od.pEvents);
+            SafeRelease(ob);
+            return *gotFrame ? lastRc : 1;
+        }
+        if (ohr == MF_E_TRANSFORM_STREAM_CHANGE)
+        {
+            SafeRelease(od.pSample);
+            SafeRelease(od.pEvents);
+            SafeRelease(ob);
+            IMFMediaType* nt = nullptr;
+            HRESULT thr = g_dec->GetOutputAvailableType(0, 0, &nt);
+            if (FAILED(thr) || !nt) return -4;
+            RefreshOutputMediaType(nt);
+            thr = g_dec->SetOutputType(0, nt, 0);
+            nt->Release();
+            if (FAILED(thr)) return -4;
+            // DN-02: Refresh g_outInfo after dynamic resolution change to prevent MF_E_BUFFERTOOSMALL.
+            g_dec->GetOutputStreamInfo(0, &g_outInfo);
+            continue;
+        }
+        if (FAILED(ohr))
+        {
+            SafeRelease(od.pSample);
+            SafeRelease(od.pEvents);
+            SafeRelease(ob);
+            return -4;
+        }
+
+        if (od.pSample)
+        {
+            IMFMediaBuffer* use = nullptr;
+            if (SUCCEEDED(od.pSample->ConvertToContiguousBuffer(&use)))
+            {
+                IMF2DBuffer* buf2d = nullptr;
+                BYTE* q = nullptr;
+                LONG pitch = 0;
+                if (SUCCEEDED(use->QueryInterface(IID_PPV_ARGS(&buf2d))) &&
+                    SUCCEEDED(buf2d->Lock2D(&q, &pitch)))
+                {
+                    int actualStride = pitch < 0 ? (int)(-pitch) : (int)pitch;
+                    if (actualStride < g_outW) actualStride = g_outW;
+                    if (cap > 0 && (size_t)g_outW * g_outH * 4 <= (size_t)cap)
+                    {
+                        Nv12ToBgra(q, actualStride, g_outW, g_outH, out);
+                        *outLen = g_outW * g_outH * 4;
+                        *outW = g_outW;
+                        *outH = g_outH;
+                        *gotFrame = true;
+                        lastRc = 0;
+                    }
+                    else
+                    {
+                        lastRc = -5;
+                    }
+                    buf2d->Unlock2D();
+                    buf2d->Release();
+                }
+                else
+                {
+                    if (buf2d) buf2d->Release();
+                    DWORD n = 0;
+                    use->GetCurrentLength(&n);
+                    DWORD c = 0;
+                    size_t needBytes = (size_t)g_outStride * g_outH * 3 / 2;
+                    if (n >= (DWORD)needBytes && SUCCEEDED(use->Lock(&q, &c, nullptr)))
+                    {
+                        if (cap > 0 && (size_t)g_outW * g_outH * 4 <= (size_t)cap)
+                        {
+                            Nv12ToBgra(q, g_outStride, g_outW, g_outH, out);
+                            *outLen = g_outW * g_outH * 4;
+                            *outW = g_outW;
+                            *outH = g_outH;
+                            *gotFrame = true;
+                            lastRc = 0;
+                        }
+                        else lastRc = -5;
+                        use->Unlock();
+                    }
+                }
+                use->Release();
+            }
+        }
+        bool moreQueued = (od.dwStatus & MFT_OUTPUT_DATA_BUFFER_INCOMPLETE) != 0;
+        SafeRelease(od.pSample);
+        SafeRelease(od.pEvents);
+        SafeRelease(ob);
+        if (lastRc == -5) return -5;
+        // Continue looping until MF_E_TRANSFORM_NEED_MORE_INPUT if MFT flagged more frames or queued output.
+        if (!moreQueued && iter >= 1 && *gotFrame)
+            return lastRc;
+    }
+    return *gotFrame ? lastRc : 1;
+}
+
 extern "C" __declspec(dllexport) int NlvDecStart(int w, int h)
 {
+    std::lock_guard<std::recursive_mutex> lk(g_decMutex);
+    NlvDecStop();
     HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     g_comInit = SUCCEEDED(hr);
+    g_comInitTid = g_comInit ? GetCurrentThreadId() : 0;
     hr = MFStartup(MF_VERSION);
     if (FAILED(hr)) { NlvDecStop(); return 1; }
     g_mfStarted = true;
@@ -68,7 +230,6 @@ extern "C" __declspec(dllexport) int NlvDecStart(int w, int h)
     if (FAILED(hr)) { NlvDecStop(); return 3; }
 
     {
-        // 低延迟必须在 SetInput/OutputType 之前设置，避免软解按默认缓冲策略初始化。
         IMFAttributes* attrs = nullptr;
         if (SUCCEEDED(g_dec->GetAttributes(&attrs)))
         {
@@ -95,17 +256,13 @@ extern "C" __declspec(dllexport) int NlvDecStart(int w, int h)
     ComPtr<IMFMediaType> ot;
     hr = g_dec->GetOutputAvailableType(0, 0, &ot);
     if (FAILED(hr)) { NlvDecStop(); return 6; }
-    UINT32 ow = 0, oh = 0;
-    MFGetAttributeSize(ot.Get(), MF_MT_FRAME_SIZE, &ow, &oh);
-    g_outW = (int)ow;
-    g_outH = (int)oh;
+    RefreshOutputMediaType(ot.Get());
     hr = g_dec->SetOutputType(0, ot.Get(), 0);
     if (FAILED(hr)) { NlvDecStop(); return 7; }
 
     g_dec->GetOutputStreamInfo(0, &g_outInfo);
     g_dec->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
     g_dec->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
-    g_nv12.resize((size_t)g_outW * g_outH * 3 / 2);
     g_ts = 0;
     return 0;
 }
@@ -113,7 +270,8 @@ extern "C" __declspec(dllexport) int NlvDecStart(int w, int h)
 extern "C" __declspec(dllexport) int NlvDecFrame(const BYTE* data, int len,
     BYTE* out, int cap, int* outLen, int* outW, int* outH)
 {
-    if (!g_dec || !data || len <= 0 || !out) return -1;
+    std::lock_guard<std::recursive_mutex> lk(g_decMutex);
+    if (!g_dec || !data || len <= 0 || !out || cap <= 0 || !outLen || !outW || !outH) return -1;
     *outLen = 0;
     *outW = g_outW;
     *outH = g_outH;
@@ -131,91 +289,36 @@ extern "C" __declspec(dllexport) int NlvDecFrame(const BYTE* data, int len,
     sample->SetSampleTime(g_ts);
     sample->SetSampleDuration(333333);
     g_ts += 333333;
+
+    bool gotBefore = false;
+    int preRc = 1;
     HRESULT hr = g_dec->ProcessInput(0, sample, 0);
+    // DN-02: 遇 MF_E_NOTACCEPTING 必须先循环排空 MFT 输出队列，再重喂当前 Sample，绝不可直接 return 1 永久死锁！
+    if (hr == MF_E_NOTACCEPTING)
+    {
+        preRc = DrainOutputFrames(out, cap, outLen, outW, outH, &gotBefore);
+        if (preRc < 0)
+        {
+            sample->Release();
+            buf->Release();
+            return preRc;
+        }
+        hr = g_dec->ProcessInput(0, sample, 0);
+    }
     sample->Release();
     buf->Release();
-    if (hr == MF_E_NOTACCEPTING) return 1;
+    if (hr == MF_E_NOTACCEPTING) return gotBefore ? 0 : 1;
     if (FAILED(hr)) return -3;
 
-    for (;;)
-    {
-        MFT_OUTPUT_DATA_BUFFER od = {};
-        od.dwStreamID = 0;
-        IMFMediaBuffer* ob = nullptr;
-        IMFSample* os = nullptr;
-        if (!(g_outInfo.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES))
-        {
-            MFCreateMemoryBuffer(g_outInfo.cbSize ? g_outInfo.cbSize : (DWORD)(g_outW * g_outH * 2), &ob);
-            MFCreateSample(&os);
-            os->AddBuffer(ob);
-            od.pSample = os;
-        }
-        DWORD st = 0;
-        HRESULT ohr = g_dec->ProcessOutput(0, 1, &od, &st);
-        if (ohr == MF_E_TRANSFORM_NEED_MORE_INPUT)
-        {
-            if (od.pSample) od.pSample->Release();
-            if (ob) ob->Release();
-            return 1;
-        }
-        if (ohr == MF_E_TRANSFORM_STREAM_CHANGE)
-        {
-            if (od.pSample) od.pSample->Release();
-            if (ob) ob->Release();
-            IMFMediaType* nt = nullptr;
-            if (SUCCEEDED(g_dec->GetOutputAvailableType(0, 0, &nt)))
-            {
-                UINT32 ow = 0, oh = 0;
-                MFGetAttributeSize(nt, MF_MT_FRAME_SIZE, &ow, &oh);
-                if (ow && oh) { g_outW = (int)ow; g_outH = (int)oh; g_nv12.resize((size_t)ow * oh * 3 / 2); }
-                g_dec->SetOutputType(0, nt, 0);
-                nt->Release();
-            }
-            continue;
-        }
-        if (FAILED(ohr))
-        {
-            if (od.pSample) od.pSample->Release();
-            if (od.pEvents) od.pEvents->Release();
-            if (ob) ob->Release();
-            return -4;
-        }
-
-        int rc = 1;
-        if (od.pSample)
-        {
-            IMFMediaBuffer* use = nullptr;
-            if (SUCCEEDED(od.pSample->GetBufferByIndex(0, &use)))
-            {
-                DWORD n = 0;
-                use->GetCurrentLength(&n);
-                BYTE* q = nullptr;
-                DWORD c = 0;
-                if (n >= (DWORD)g_nv12.size() && SUCCEEDED(use->Lock(&q, &c, nullptr)))
-                {
-                    if ((int)((size_t)g_outW * g_outH * 4) <= cap)
-                    {
-                        Nv12ToBgra(q, g_outW, g_outH, out);
-                        *outLen = g_outW * g_outH * 4;
-                        *outW = g_outW;
-                        *outH = g_outH;
-                        rc = 0;
-                    }
-                    else rc = -5;
-                    use->Unlock();
-                }
-                use->Release();
-            }
-        }
-        if (od.pSample) od.pSample->Release();
-        if (od.pEvents) od.pEvents->Release();
-        if (ob) ob->Release();
-        return rc;
-    }
+    bool gotAfter = false;
+    int rc = DrainOutputFrames(out, cap, outLen, outW, outH, &gotAfter);
+    if (rc < 0) return rc;
+    return (gotAfter || gotBefore) ? 0 : 1;
 }
 
 extern "C" __declspec(dllexport) void NlvDecStop()
 {
+    std::lock_guard<std::recursive_mutex> lk(g_decMutex);
     if (g_dec)
     {
         g_dec->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
@@ -224,6 +327,12 @@ extern "C" __declspec(dllexport) void NlvDecStop()
     g_dec.Reset();
     g_nv12.clear();
     g_nv12.shrink_to_fit();
+    g_outW = g_outH = g_outStride = 0;
     if (g_mfStarted) { MFShutdown(); g_mfStarted = false; }
-    if (g_comInit) { CoUninitialize(); g_comInit = false; }
+    if (g_comInit)
+    {
+        if (g_comInitTid == GetCurrentThreadId()) CoUninitialize();
+        g_comInit = false;
+        g_comInitTid = 0;
+    }
 }

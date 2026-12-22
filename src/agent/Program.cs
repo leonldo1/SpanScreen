@@ -11,21 +11,28 @@ namespace NewLanVnc
 {
     static class Program
     {
+#if !MERGED_APP
         static IntPtr mutex;
 
         /// <summary>测试用：--no-elevate 时强制普通模式，不安装/启动系统服务，也不改防火墙。</summary>
         internal static bool NoElevate;
+#endif
 
         internal static bool IsAdmin()
         {
             try
             {
-                WindowsPrincipal p = new WindowsPrincipal(WindowsIdentity.GetCurrent());
-                return p.IsInRole(WindowsBuiltInRole.Administrator);
+                // AG-19: 释放 WindowsIdentity 原生令牌句柄。
+                using (WindowsIdentity id = WindowsIdentity.GetCurrent())
+                {
+                    WindowsPrincipal p = new WindowsPrincipal(id);
+                    return p.IsInRole(WindowsBuiltInRole.Administrator);
+                }
             }
             catch (Exception) { return false; }
         }
 
+#if !MERGED_APP
         /// <summary>清理 3 天前的剪贴板/反向拖拽临时文件：不清理会长期占用 C 盘。</summary>
         static void CleanOldTemp()
         {
@@ -278,5 +285,6 @@ namespace NewLanVnc
             app.Run(win);
             return 0;
         }
+#endif
     }
 }

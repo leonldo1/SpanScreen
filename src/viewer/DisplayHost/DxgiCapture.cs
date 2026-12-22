@@ -154,7 +154,8 @@ namespace NewLanVncViewer
             try
             {
                 long feedAgo, outAgo, feedToOut;
-                NlvDxgiEncoderTiming(out feedAgo, out outAgo, out feedToOut);
+                lock (NativeMediaLock.CaptureCallLock)
+                    NlvDxgiEncoderTiming(out feedAgo, out outAgo, out feedToOut);
                 return "lastFeedAgo=" + feedAgo + "ms lastOutAgo=" + outAgo +
                     "ms feedToOut=" + feedToOut + "ms";
             }
@@ -168,7 +169,9 @@ namespace NewLanVncViewer
             try
             {
                 byte[] b = new byte[640];
-                int n = NlvDxgiEncoderInfo(b, b.Length);
+                int n;
+                lock (NativeMediaLock.CaptureCallLock)
+                    n = NlvDxgiEncoderInfo(b, b.Length);
                 if (n <= 0) return "none";
                 if (n > b.Length) n = b.Length;
                 return Encoding.ASCII.GetString(b, 0, n);
@@ -180,14 +183,18 @@ namespace NewLanVncViewer
         public static bool SetCursorCompose(bool on)
         {
             if (!NativeCapture.Ensure()) return false;
-            try { NlvDxgiSetCursorCompose(on ? 1 : 0); return true; }
+            try
+            {
+                lock (NativeMediaLock.CaptureCallLock) NlvDxgiSetCursorCompose(on ? 1 : 0);
+                return true;
+            }
             catch (Exception e) { Log.Write("dxgi cursor compose: " + e.Message); return false; }
         }
 
         public static void ForceKeyframe()
         {
             if (!NativeCapture.Ensure()) return;
-            try { NlvDxgiForceKeyframe(); } catch (Exception) { }
+            try { lock (NativeMediaLock.CaptureCallLock) NlvDxgiForceKeyframe(); } catch (Exception) { }
         }
     }
 }

@@ -159,8 +159,8 @@ namespace NewLanVnc.Entry
         {
             if (!NewLanVnc.Program.IsAdmin()) return "需要管理员权限。";
             string error = NewLanVnc.ServiceInstaller.StopService();
-            // 协助结束即撤销「仅本次」的扩展屏授权；下次协助必须重新询问（W1）。
-            NewLanVnc.DisplayConsent.Clear();
+            // 协助结束即撤销「仅本次」的三类授权并写全局撤销时间戳，作废普通用户 HKCU 残留（VS-04）。
+            NewLanVnc.DisplayConsent.ClearAllAssistConsents();
             return error;
         }
 

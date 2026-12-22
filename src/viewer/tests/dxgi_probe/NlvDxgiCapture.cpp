@@ -23,7 +23,9 @@
 using Microsoft::WRL::ComPtr;
 
 extern "C" __declspec(dllexport) void NlvDxgiStop();
+extern "C" __declspec(dllexport) void NlvDxgiForceKeyframe();
 
+static std::recursive_mutex g_capMutex;
 static ComPtr<ID3D11Device> g_device;
 static ComPtr<ID3D11DeviceContext> g_context;
 static ComPtr<IDXGIOutputDuplication> g_dupl;
@@ -39,6 +41,7 @@ static HBITMAP g_cursorDib = NULL;
 static void* g_cursorBits = NULL;
 static HGDIOBJ g_cursorOld = NULL;
 static bool g_comInit = false;
+static DWORD g_comInitTid = 0;
 static std::vector<BYTE> g_bgr;
 static std::vector<BYTE> g_jpeg(8 * 1024 * 1024);
 static std::vector<BYTE> g_png(32 * 1024 * 1024);
@@ -232,7 +235,10 @@ static const BYTE* ComposeCursor(const BYTE* src, UINT pitch)
                 { cw = bm.bmWidth; ch = bm.bmHeight / 2; }
                 int dw = (int)(cw * g_cursorScale);
                 int dh = (int)(ch * g_cursorScale);
-                DrawIconEx(g_cursorDc, lx - ii.xHotspot, ly - ii.yHotspot,
+                // DN-11: 光标热点坐标同步按 g_cursorScale 缩放
+                int hx = (int)(ii.xHotspot * g_cursorScale);
+                int hy = (int)(ii.yHotspot * g_cursorScale);
+                DrawIconEx(g_cursorDc, lx - hx, ly - hy,
                     ci.hCursor, dw, dh, 0, NULL, DI_NORMAL);
                 if (ii.hbmColor) DeleteObject(ii.hbmColor);
                 if (ii.hbmMask) DeleteObject(ii.hbmMask);
@@ -242,9 +248,12 @@ static const BYTE* ComposeCursor(const BYTE* src, UINT pitch)
     return dst;
 }
 
-// BT.709 limited range BGRA -> NV12
+// BT.709 limited range BGRA -> NV12（DN-04: 偶数宽高保护，防止奇数分辨率堆越界）
 static void BgraToNv12(const BYTE* src, int w, int h, UINT srcPitch, BYTE* dst)
 {
+    int ew = w & ~1;
+    int eh = h & ~1;
+    if (ew <= 0 || eh <= 0) return;
     BYTE* yp = dst;
     BYTE* uv = dst + (size_t)w * h;
     for (int y = 0; y < h; y++)
@@ -258,12 +267,12 @@ static void BgraToNv12(const BYTE* src, int w, int h, UINT srcPitch, BYTE* dst)
             d[x] = (BYTE)(yv < 16 ? 16 : yv > 235 ? 235 : yv);
         }
     }
-    for (int y = 0; y < h; y += 2)
+    for (int y = 0; y < eh; y += 2)
     {
         const BYTE* s0 = src + (size_t)y * srcPitch;
         const BYTE* s1 = s0 + srcPitch;
         BYTE* d = uv + (size_t)(y / 2) * w;
-        for (int x = 0; x < w; x += 2)
+        for (int x = 0; x < ew; x += 2)
         {
             int b = s0[x*4] + s0[x*4+4] + s1[x*4] + s1[x*4+4];
             int g = s0[x*4+1] + s0[x*4+5] + s1[x*4+1] + s1[x*4+5];
@@ -310,53 +319,61 @@ static bool HasIdr(const BYTE* p, DWORD len)
 static int StartCapture(int targetLeft, int targetTop,
     int targetWidth, int targetHeight, double cursorScale)
 {
-    (void)targetWidth;
-    (void)targetHeight;
+    // DN-03: 清理旧实例并严格按 (left, top, width, height) 四元组精确匹配，命中即 break，绝不抓错物理隐私屏
+    NlvDxgiStop();
     g_left = targetLeft;
     g_top = targetTop;
     g_cursorScale = cursorScale > 0 ? cursorScale : 1.0;
     HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     g_comInit = SUCCEEDED(hr);
+    g_comInitTid = g_comInit ? GetCurrentThreadId() : 0;
 
     ComPtr<IDXGIFactory1> factory;
     hr = CreateDXGIFactory1(IID_PPV_ARGS(&factory));
-    if (FAILED(hr)) { if (g_comInit) CoUninitialize(); return 1; }
+    if (FAILED(hr)) { NlvDxgiStop(); return 1; }
 
     ComPtr<IDXGIAdapter1> chosenAdapter;
     ComPtr<IDXGIOutput> chosenOutput;
-    for (UINT ai = 0; ; ai++)
+    bool exactFound = false;
+    for (UINT ai = 0; !exactFound; ai++)
     {
         ComPtr<IDXGIAdapter1> ad;
         hr = factory->EnumAdapters1(ai, &ad);
-        if (hr == DXGI_ERROR_NOT_FOUND) break;
-        if (FAILED(hr)) break;
+        if (hr == DXGI_ERROR_NOT_FOUND || FAILED(hr)) break;
         for (UINT oi = 0; ; oi++)
         {
             ComPtr<IDXGIOutput> out;
             hr = ad->EnumOutputs(oi, &out);
-            if (hr == DXGI_ERROR_NOT_FOUND) break;
-            if (FAILED(hr)) break;
+            if (hr == DXGI_ERROR_NOT_FOUND || FAILED(hr)) break;
             DXGI_OUTPUT_DESC od;
             out->GetDesc(&od);
             if (!od.AttachedToDesktop) continue;
             long left = od.DesktopCoordinates.left;
-            if (left == targetLeft || (targetLeft < 0 && left >= 3000))
+            long top = od.DesktopCoordinates.top;
+            long width = od.DesktopCoordinates.right - od.DesktopCoordinates.left;
+            long height = od.DesktopCoordinates.bottom - od.DesktopCoordinates.top;
+            bool posMatch = (left == targetLeft && top == targetTop);
+            bool sizeMatch = (targetWidth <= 0 || width == targetWidth) &&
+                             (targetHeight <= 0 || height == targetHeight);
+            if (posMatch && sizeMatch)
             {
                 chosenAdapter = ad;
                 chosenOutput = out;
+                exactFound = true;
+                break;
             }
         }
     }
-    if (!chosenOutput) { if (g_comInit) CoUninitialize(); return 2; }
+    if (!chosenOutput) { NlvDxgiStop(); return 2; }
 
     D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_10_0;
     hr = D3D11CreateDevice(chosenAdapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0,
         nullptr, 0, D3D11_SDK_VERSION, &g_device, &fl, &g_context);
-    if (FAILED(hr)) { if (g_comInit) CoUninitialize(); return 3; }
+    if (FAILED(hr)) { NlvDxgiStop(); return 3; }
 
-    if (FAILED(chosenOutput.As(&g_out1))) { if (g_comInit) CoUninitialize(); return 4; }
+    if (FAILED(chosenOutput.As(&g_out1))) { NlvDxgiStop(); return 4; }
     hr = g_out1->DuplicateOutput(g_device.Get(), &g_dupl);
-    if (FAILED(hr)) { if (g_comInit) CoUninitialize(); return 5; }
+    if (FAILED(hr)) { NlvDxgiStop(); return 5; }
 
     DXGI_OUTDUPL_DESC dd;
     g_dupl->GetDesc(&dd);
@@ -370,7 +387,7 @@ static int StartCapture(int targetLeft, int targetTop,
     sd.Usage = D3D11_USAGE_STAGING;
     sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
     hr = g_device->CreateTexture2D(&sd, nullptr, &g_staging);
-    if (FAILED(hr)) { if (g_comInit) CoUninitialize(); return 6; }
+    if (FAILED(hr)) { NlvDxgiStop(); return 6; }
 
     BITMAPINFO bi = {};
     bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -385,7 +402,7 @@ static int StartCapture(int targetLeft, int targetTop,
 
     hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
         IID_PPV_ARGS(&g_wic));
-    if (FAILED(hr)) { if (g_comInit) CoUninitialize(); return 7; }
+    if (FAILED(hr)) { NlvDxgiStop(); return 7; }
     return 0;
 }
 
@@ -591,8 +608,9 @@ static void HandleOutputEvent()
     }
     else if (SUCCEEDED(ohr) && od.pSample)
     {
+        // DN-04: 使用 ConvertToContiguousBuffer 避免多 Buffer IDR 帧截断
         IMFMediaBuffer* use = nullptr;
-        if (SUCCEEDED(od.pSample->GetBufferByIndex(0, &use)))
+        if (SUCCEEDED(od.pSample->ConvertToContiguousBuffer(&use)))
         {
             DWORD len = 0;
             use->GetCurrentLength(&len);
@@ -603,7 +621,12 @@ static void HandleOutputEvent()
                 EncPacket pkt;
                 pkt.data.assign(p, p + len);
                 pkt.key = HasIdr(p, len) ? 1 : 0;
-                if (g_pkts.size() >= 4) g_pkts.pop_front();
+                if (g_pkts.size() >= 4)
+                {
+                    g_pkts.pop_front();
+                    // DN-04: 满队列丢弃参考帧后主动请求关键帧恢复参考链，防止长期花屏
+                    NlvDxgiForceKeyframe();
+                }
                 g_pkts.push_back(std::move(pkt));
                 g_outFrames++;
                 g_lastOutMs = QpcMs();
@@ -677,8 +700,8 @@ static int DrainEncoder(BYTE* out, int cap, int* outLen, int* keyframe)
 
 static void PumpEncoderEvents(DWORD ms)
 {
-    DWORD end = GetTickCount() + ms;
-    while (GetTickCount() < end)
+    ULONGLONG end = GetTickCount64() + (ULONGLONG)ms;
+    while (GetTickCount64() < end)
     {
         ComPtr<IMFMediaEvent> ev;
         HRESULT hr = g_gen->GetEvent(MF_EVENT_FLAG_NO_WAIT, &ev);
@@ -693,9 +716,8 @@ static void PumpEncoderEvents(DWORD ms)
 
 static int PumpEncoder(BYTE* out, int cap, int* outLen, int* keyframe)
 {
-    // 鏈€澶氱瓑 8ms 鎷夸竴涓?NeedInput锛涢€氬父浜嬩欢宸茬粡鍦ㄩ槦鍒楅噷銆?
-    DWORD start = GetTickCount();
-    while (!g_encCanFeed && GetTickCount() - start < 8)
+    ULONGLONG start = GetTickCount64();
+    while (!g_encCanFeed && GetTickCount64() - start < 8)
     {
         ComPtr<IMFMediaEvent> ev;
         HRESULT hr = g_gen->GetEvent(MF_EVENT_FLAG_NO_WAIT, &ev);
@@ -708,11 +730,10 @@ static int PumpEncoder(BYTE* out, int cap, int* outLen, int* keyframe)
     }
     if (g_encCanFeed && FeedNv12(false)) g_encCanFeed = false;
 
-    // 喂完帧后短等硬件输出（3–8ms 常见），别 0ms 就放弃把尾帧留到下一轮。
     if (!g_encCanFeed && g_pkts.empty())
     {
-        DWORD after = GetTickCount();
-        while (g_pkts.empty() && GetTickCount() - after < 10)
+        ULONGLONG after = GetTickCount64();
+        while (g_pkts.empty() && GetTickCount64() - after < 10)
         {
             ComPtr<IMFMediaEvent> ev;
             HRESULT hr = g_gen->GetEvent(MF_EVENT_FLAG_NO_WAIT, &ev);
@@ -730,6 +751,7 @@ static int PumpEncoder(BYTE* out, int cap, int* outLen, int* keyframe)
 extern "C" __declspec(dllexport) int NlvDxgiStart(int targetLeft, int targetTop,
     int targetWidth, int targetHeight, int quality, double cursorScale)
 {
+    std::lock_guard<std::recursive_mutex> lk(g_capMutex);
     (void)quality;
     return StartCapture(targetLeft, targetTop, targetWidth, targetHeight, cursorScale);
 }
@@ -737,6 +759,7 @@ extern "C" __declspec(dllexport) int NlvDxgiStart(int targetLeft, int targetTop,
 extern "C" __declspec(dllexport) int NlvDxgiStartH264(int targetLeft, int targetTop,
     int targetWidth, int targetHeight, int bitrate, double cursorScale)
 {
+    std::lock_guard<std::recursive_mutex> lk(g_capMutex);
     int rc = StartCapture(targetLeft, targetTop, targetWidth, targetHeight, cursorScale);
     if (rc != 0) return rc;
     rc = StartH264Encoder(bitrate);
@@ -755,15 +778,34 @@ static bool AcquireMapped(DXGI_OUTDUPL_FRAME_INFO* fi, ComPtr<IDXGIResource>* re
     {
         if (!g_out1) { *rc = -1; return false; }
         HRESULT dr = g_out1->DuplicateOutput(g_device.Get(), &g_dupl);
-        if (FAILED(dr)) { *rc = -2; return false; }
+        if (FAILED(dr) || !g_dupl) { *rc = -2; return false; }
+        DXGI_OUTDUPL_DESC dd = {};
+        g_dupl->GetDesc(&dd);
+        if (dd.ModeDesc.Width != g_w || dd.ModeDesc.Height != g_h)
+        {
+            g_dupl.Reset();
+            *rc = -2;
+            return false;
+        }
     }
     HRESULT hr = g_dupl->AcquireNextFrame((DWORD)timeoutMs, fi, res->GetAddressOf());
     if (hr == DXGI_ERROR_ACCESS_LOST || hr == DXGI_ERROR_INVALID_CALL)
     {
         g_dupl.Reset();
         HRESULT dr = g_out1 ? g_out1->DuplicateOutput(g_device.Get(), &g_dupl) : E_FAIL;
-        if (SUCCEEDED(dr))
+        if (SUCCEEDED(dr) && g_dupl)
+        {
+            // DN-03: 重建 duplication 后校验分辨率，若已变更立即返 -2 让上层重建 staging/编码管线
+            DXGI_OUTDUPL_DESC dd = {};
+            g_dupl->GetDesc(&dd);
+            if (dd.ModeDesc.Width != g_w || dd.ModeDesc.Height != g_h)
+            {
+                g_dupl.Reset();
+                *rc = -2;
+                return false;
+            }
             hr = g_dupl->AcquireNextFrame((DWORD)timeoutMs, fi, res->GetAddressOf());
+        }
     }
     if (hr == DXGI_ERROR_WAIT_TIMEOUT) { *rc = 1; return false; }
     if (FAILED(hr)) { *rc = -2; return false; }
@@ -776,7 +818,8 @@ static bool AcquireMapped(DXGI_OUTDUPL_FRAME_INFO* fi, ComPtr<IDXGIResource>* re
 extern "C" __declspec(dllexport) int NlvDxgiFrame(BYTE* buf, int cap, int* outLen,
     int* outW, int* outH, int timeoutMs)
 {
-    if (!buf || cap <= 0) return -1;
+    std::lock_guard<std::recursive_mutex> lk(g_capMutex);
+    if (!buf || cap <= 0 || !g_context || !g_staging) return -1;
     DXGI_OUTDUPL_FRAME_INFO fi;
     ComPtr<IDXGIResource> res;
     ComPtr<ID3D11Texture2D> tex;
@@ -802,7 +845,8 @@ extern "C" __declspec(dllexport) int NlvDxgiFrame(BYTE* buf, int cap, int* outLe
 extern "C" __declspec(dllexport) int NlvDxgiFrameH264(BYTE* buf, int cap, int* outLen,
     int* outW, int* outH, int timeoutMs, int* keyframe, unsigned long long* hash, int* changed)
 {
-    if (!buf || cap <= 0 || !g_h264) return -1;
+    std::lock_guard<std::recursive_mutex> lk(g_capMutex);
+    if (!buf || cap <= 0 || !g_h264 || !g_context || !g_staging) return -1;
     *outLen = 0;
     *keyframe = 0;
     *changed = 0;
@@ -813,7 +857,8 @@ extern "C" __declspec(dllexport) int NlvDxgiFrameH264(BYTE* buf, int cap, int* o
     int rc = 0;
     if (!AcquireMapped(&fi, &res, &tex, timeoutMs, &rc))
     {
-        // 妗岄潰闈欐鏃朵篃瑕佹妸缂栫爜鍣ㄩ噷宸茬粡缂栧ソ鐨勫熬甯у彇鍑烘潵锛屼笉鑳界洿鎺?return 1銆?        if (rc == 1)
+        // DN-03: Only drain tail frames on WAIT_TIMEOUT (rc == 1); never swallow rc == -2 (ACCESS_LOST / mode change).
+        if (rc == 1)
         {
             int d = DrainEncoder(buf, cap, outLen, keyframe);
             // 桌面已静止但编码器里还有已喂未吐的帧：先等一次输出事件，
@@ -857,7 +902,7 @@ extern "C" __declspec(dllexport) int NlvDxgiFrameH264(BYTE* buf, int cap, int* o
 
     const BYTE* pixels = ComposeCursor((const BYTE*)map.pData, map.RowPitch);
     UINT pitch = (pixels == (const BYTE*)g_cursorBits) ? g_w * 4 : map.RowPitch;
-    // 闈欐鍒ゅ畾蹇界暐搴曢儴浠诲姟鏍忥細鎼滅储妗嗗厜鏍?鏃堕挓鍔ㄧ敾浼氭瘡绉掑彉鍑犳锛?    // 鍚﹀垯 400ms 璁℃椂姘歌繙琚噸缃紝PNG 琛ユ竻姘歌繙涓嶈Е鍙戙€侾NG 鏈韩浠嶅彂鏁村抚銆?
+    // Ignore bottom taskbar area for static-frame hash so clock/cursor blink does not suppress still PNG.
     int ignoreBottom = (int)g_h / 12;
     if (ignoreBottom < 64) ignoreBottom = 64;
     int hashRows = g_h > 160 ? (int)g_h - ignoreBottom : (int)g_h;
@@ -879,6 +924,7 @@ extern "C" __declspec(dllexport) int NlvDxgiFrameH264(BYTE* buf, int cap, int* o
 extern "C" __declspec(dllexport) int NlvDxgiStill(BYTE* buf, int cap, int* outLen,
     int* outW, int* outH)
 {
+    std::lock_guard<std::recursive_mutex> lk(g_capMutex);
     if (!buf || cap <= 0 || !g_cursorBits || !g_wic) return -1;
     int len = 0;
     HRESULT hr = EncodePng(g_wic.Get(), (const BYTE*)g_cursorBits, g_w * 4, buf, cap, &len);
@@ -891,12 +937,14 @@ extern "C" __declspec(dllexport) int NlvDxgiStill(BYTE* buf, int cap, int* outLe
 
 extern "C" __declspec(dllexport) void NlvDxgiSetCursorCompose(int on)
 {
+    std::lock_guard<std::recursive_mutex> lk(g_capMutex);
     g_composeCursor = on != 0;
 }
 
 extern "C" __declspec(dllexport) int NlvDxgiFlushH264(BYTE* buf, int cap,
     int* outLen, int* outW, int* outH, int* keyframe)
 {
+    std::lock_guard<std::recursive_mutex> lk(g_capMutex);
     if (!buf || cap <= 0 || !g_h264 || !g_gen) return -1;
     *outLen = 0;
     *keyframe = 0;
@@ -925,6 +973,7 @@ extern "C" __declspec(dllexport) int NlvDxgiEncoderTiming(long long* feedAgo,
 
 extern "C" __declspec(dllexport) int NlvDxgiEncoderInfo(BYTE* out, int cap)
 {
+    std::lock_guard<std::recursive_mutex> lk(g_capMutex);
     if (!out || cap <= 0) return 0;
     char buf[640];
     snprintf(buf, sizeof(buf), "%s fed=%llu out=%llu tail=%d tailFeeds=%d",
@@ -939,6 +988,7 @@ extern "C" __declspec(dllexport) int NlvDxgiEncoderInfo(BYTE* out, int cap)
 
 extern "C" __declspec(dllexport) void NlvDxgiForceKeyframe()
 {
+    std::lock_guard<std::recursive_mutex> lk(g_capMutex);
     if (!g_enc) return;
     ICodecAPI* codec = nullptr;
     if (SUCCEEDED(g_enc->QueryInterface(IID_PPV_ARGS(&codec))))
@@ -954,6 +1004,7 @@ extern "C" __declspec(dllexport) void NlvDxgiForceKeyframe()
 
 extern "C" __declspec(dllexport) int NlvDxgiStillStart()
 {
+    std::lock_guard<std::recursive_mutex> lk(g_capMutex);
     if (!g_h264 || !g_cursorBits) return -1;
     if (g_stillState.load() == 1) return 1;
     if (g_stillThread.joinable()) g_stillThread.join();
@@ -1003,6 +1054,7 @@ extern "C" __declspec(dllexport) int NlvDxgiStillStart()
 extern "C" __declspec(dllexport) int NlvDxgiStillPoll(BYTE* out, int cap,
     int* outLen, int* outW, int* outH)
 {
+    std::lock_guard<std::recursive_mutex> lk(g_capMutex);
     int st = g_stillState.load();
     if (st == 1) return 1;
     if (st == 2)
@@ -1036,6 +1088,7 @@ extern "C" __declspec(dllexport) void NlvDxgiStillCancel()
 
 extern "C" __declspec(dllexport) void NlvDxgiStop()
 {
+    std::lock_guard<std::recursive_mutex> lk(g_capMutex);
     g_h264 = false;
     g_stillCancel.store(true);
     if (g_stillThread.joinable()) g_stillThread.join();
@@ -1067,5 +1120,11 @@ extern "C" __declspec(dllexport) void NlvDxgiStop()
     g_context.Reset();
     g_device.Reset();
     g_wic.Reset();
-    if (g_comInit) { CoUninitialize(); g_comInit = false; }
+    if (g_comInit)
+    {
+        // DN-01: Only call CoUninitialize on the thread that initialized COM (never corrupt WPF STA UI thread).
+        if (g_comInitTid == GetCurrentThreadId()) CoUninitialize();
+        g_comInit = false;
+        g_comInitTid = 0;
+    }
 }

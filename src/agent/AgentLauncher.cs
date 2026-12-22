@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Threading;
 
 namespace NewLanVnc
@@ -73,19 +75,91 @@ namespace NewLanVnc
             public WtsState State;
         }
 
+        static readonly Dictionary<int, EventWaitHandle> heldExitEvents = new Dictionary<int, EventWaitHandle>();
+
+        public static string GlobalExitEventName(int session)
+        {
+            return "Global\\NewLanVncAgentExit_" + session;
+        }
+
+        public static string LocalExitEventName(int session)
+        {
+            return "Local\\NewLanVncAgentExit_" + session;
+        }
+
+        /// <summary>
+        /// AG-09: 由 SYSTEM 服务在启动用户会话助手前创建带显式 DACL 的 Global\ 退出事件：
+        /// SYSTEM/Administrators 拥有完全控制，目标用户仅拥有 Synchronize（可等待、不可伪造/误触发）。
+        /// </summary>
+        static void EnsureGlobalExitEvent(int session, SecurityIdentifier userSid)
+        {
+            lock (heldExitEvents)
+            {
+                EventWaitHandle existing;
+                if (heldExitEvents.TryGetValue(session, out existing) && existing != null)
+                {
+                    try { existing.Reset(); return; }
+                    catch (Exception)
+                    {
+                        try { existing.Dispose(); } catch (Exception) { }
+                        heldExitEvents.Remove(session);
+                    }
+                }
+                try
+                {
+                    EventWaitHandleSecurity sec = new EventWaitHandleSecurity();
+                    sec.SetAccessRuleProtection(true, false);
+                    sec.AddAccessRule(new EventWaitHandleAccessRule(
+                        new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null),
+                        EventWaitHandleRights.FullControl, AccessControlType.Allow));
+                    sec.AddAccessRule(new EventWaitHandleAccessRule(
+                        new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null),
+                        EventWaitHandleRights.FullControl, AccessControlType.Allow));
+                    if (userSid != null)
+                    {
+                        sec.AddAccessRule(new EventWaitHandleAccessRule(
+                            userSid, EventWaitHandleRights.Synchronize, AccessControlType.Allow));
+                    }
+                    bool createdNew;
+                    EventWaitHandle ev = new EventWaitHandle(false, EventResetMode.ManualReset,
+                        GlobalExitEventName(session), out createdNew, sec);
+                    if (!createdNew)
+                    {
+                        try { ev.SetAccessControl(sec); } catch (Exception) { }
+                        try { ev.Reset(); } catch (Exception) { }
+                    }
+                    heldExitEvents[session] = ev;
+                }
+                catch (Exception e) { Log.Info("agent exit event create: " + e.Message); }
+            }
+        }
+
         /// <summary>通知当前会话的助手退出（停止协助/改密码时调用）。</summary>
         public static void SignalLocalExit()
         {
             SignalSessionExit(System.Diagnostics.Process.GetCurrentProcess().SessionId);
         }
 
-        /// <summary>按指定会话通知助手退出：跨会话提权（服务端）时不能用自己的会话号。</summary>
+        /// <summary>按指定会话通知助手退出：优先触发跨会话 Global\ 事件，再兜底 Local\ 事件。</summary>
         public static void SignalSessionExit(int session)
         {
+            lock (heldExitEvents)
+            {
+                EventWaitHandle held;
+                if (heldExitEvents.TryGetValue(session, out held) && held != null)
+                {
+                    try { held.Set(); } catch (Exception) { }
+                }
+            }
             try
             {
-                using (EventWaitHandle ev = EventWaitHandle.OpenExisting(
-                    "Local\\NewLanVncAgentExit_" + session))
+                using (EventWaitHandle ev = EventWaitHandle.OpenExisting(GlobalExitEventName(session)))
+                    ev.Set();
+            }
+            catch (Exception) { }
+            try
+            {
+                using (EventWaitHandle ev = EventWaitHandle.OpenExisting(LocalExitEventName(session)))
                     ev.Set();
             }
             catch (Exception) { }
@@ -97,8 +171,16 @@ namespace NewLanVnc
         /// </summary>
         public static void SignalActiveExit()
         {
-            uint session = ResolveSession();
-            if (session != 0xFFFFFFFF) SignalSessionExit((int)session);
+            List<int> sessions = new List<int>();
+            lock (heldExitEvents)
+            {
+                foreach (int s in heldExitEvents.Keys) sessions.Add(s);
+            }
+            uint active = ResolveSession();
+            if (active != 0xFFFFFFFF && !sessions.Contains((int)active))
+                sessions.Add((int)active);
+            for (int i = 0; i < sessions.Count; i++)
+                SignalSessionExit(sessions[i]);
         }
 
         /// <summary>选择当前活动会话：优先控制台，其次任一活动会话（兼容 RDP）。</summary>
@@ -130,19 +212,26 @@ namespace NewLanVnc
         }
 
         static readonly object Lk = new object();
-        static DateTime lastAttempt = DateTime.MinValue;
+        static readonly Dictionary<uint, DateTime> lastSuccessBySession = new Dictionary<uint, DateTime>();
+        static readonly Dictionary<uint, DateTime> lastFailBySession = new Dictionary<uint, DateTime>();
 
         public static void Start(uint session)
         {
             lock (Lk)
             {
-                if ((DateTime.Now - lastAttempt).TotalSeconds < 3) return;
-                lastAttempt = DateTime.Now;
+                DateTime now = DateTime.UtcNow;
+                DateTime lastOk;
+                if (lastSuccessBySession.TryGetValue(session, out lastOk) && (now - lastOk).TotalSeconds < 3)
+                    return;
+                DateTime lastErr;
+                if (lastFailBySession.TryGetValue(session, out lastErr) && (now - lastErr).TotalSeconds < 1)
+                    return;
             }
             IntPtr userToken = IntPtr.Zero;
             IntPtr primary = IntPtr.Zero;
             IntPtr env = IntPtr.Zero;
             IntPtr envToken = IntPtr.Zero;
+            bool launched = false;
             try
             {
                 if (!WTSQueryUserToken(session, out userToken))
@@ -150,6 +239,15 @@ namespace NewLanVnc
                     Log.Info("agent launch: WTSQueryUserToken failed " + Marshal.GetLastWin32Error());
                     return;
                 }
+                SecurityIdentifier userSid = null;
+                try
+                {
+                    using (WindowsIdentity wid = new WindowsIdentity(userToken))
+                        userSid = wid.User;
+                }
+                catch (Exception) { }
+                EnsureGlobalExitEvent((int)session, userSid);
+
                 if (!DuplicateTokenEx(userToken, TOKEN_ALL_ACCESS, IntPtr.Zero,
                     SecurityImpersonation, TokenPrimary, out primary))
                 {
@@ -172,6 +270,7 @@ namespace NewLanVnc
                     (ok ? "" : " error=" + Marshal.GetLastWin32Error()));
                 if (ok)
                 {
+                    launched = true;
                     CloseHandle(pi.hProcess);
                     CloseHandle(pi.hThread);
                 }
@@ -182,6 +281,11 @@ namespace NewLanVnc
             }
             finally
             {
+                lock (Lk)
+                {
+                    if (launched) lastSuccessBySession[session] = DateTime.UtcNow;
+                    else lastFailBySession[session] = DateTime.UtcNow;
+                }
                 if (envToken != IntPtr.Zero) { try { Marshal.FreeHGlobal(envToken); } catch (Exception) { } }
                 if (env != IntPtr.Zero) { try { DestroyEnvironmentBlock(env); } catch (Exception) { } }
                 if (primary != IntPtr.Zero) CloseHandle(primary);

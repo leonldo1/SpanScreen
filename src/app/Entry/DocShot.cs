@@ -26,16 +26,15 @@ namespace NewLanVnc.Entry
                     "NewLanVNC", "docshot");
             Directory.CreateDirectory(outDir);
             Theme.Install();
-            ThemeKind oldPref = Theme.Preference;
             bool oldSuppress = NewLanVncViewer.ViewerSettings.SuppressWrites;
             NewLanVncViewer.ViewerSettings.SuppressWrites = true;
             bool oldNoThumb = NewLanVncViewer.HostCard.DebugNoThumb;
             NewLanVncViewer.HostCard.DebugNoThumb = true;
             try
             {
-                // 默认出浅色图；设 NLV_DOC_DARK=1 可复核深色主题（只影响截图进程）。
+                // 默认出浅色图；设 NLV_DOC_DARK=1 可复核深色主题（UI-15: 仅内存切换，不改用户 HKCU 注册表）。
                 bool darkShot = Environment.GetEnvironmentVariable("NLV_DOC_DARK") == "1";
-                Theme.Set(darkShot ? ThemeKind.Dark : ThemeKind.Light);
+                Theme.SetInMemory(darkShot ? ThemeKind.Dark : ThemeKind.Light);
                 CaptureWorkbench(outDir);
                 CaptureChat(outDir);
                 CaptureSettings(outDir);
@@ -54,7 +53,7 @@ namespace NewLanVnc.Entry
                 WorkbenchWindow.DebugConstructionHosts = null;
                 NewLanVncViewer.HostCard.DebugNoThumb = oldNoThumb;
                 NewLanVncViewer.ViewerSettings.SuppressWrites = oldSuppress;
-                try { Theme.Set(oldPref); } catch (Exception) { }
+                try { Theme.RestoreFromPreference(); } catch (Exception) { }
             }
         }
 

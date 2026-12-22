@@ -244,6 +244,10 @@ namespace NewLanVncViewer
                 ok &= CheckTight(lines, "gradient", TestGradient());
                 ok &= CheckTight(lines, "stream_reset", TestStreamReset());
                 ok &= CheckTight(lines, "jpeg", TestJpeg());
+                ok &= CheckTight(lines, "invalid_subencoding_rejected", TestTightInvalidSubencoding());
+                ok &= CheckTight(lines, "zrle_run_overflow_rejected", TestZrleRunOverflow());
+                ok &= CheckTight(lines, "framebuffer_resize_in_frame", TestFramebufferResizeInFrame());
+                ok &= CheckTight(lines, "des_weak_key_parity", TestDesWeakKeyParity());
             }
             catch (Exception e)
             {
@@ -277,6 +281,13 @@ namespace NewLanVncViewer
                 bool utf8 = ClipHtml.ExtractFragment(ClipHtml.Build(big)) == big;
                 lines.Add((utf8 ? "PASS" : "FAIL") + " cliphtml_utf8_offsets");
                 ok &= utf8;
+
+                // AG-20: 忽略 HTML 正文内伪造的 StartFragment 以及超限整数溢出偏移
+                string fakeBody = "Version:0.9\r\n<html><body>StartFragment:00000000\r\nEndFragment:00000005</body></html>";
+                string hugeOff = "Version:0.9\r\nStartFragment:999999999999\r\nEndFragment:999999999999\r\n<html></html>";
+                bool safeHtml = ClipHtml.ExtractFragment(fakeBody) == null && ClipHtml.ExtractFragment(hugeOff) == null;
+                lines.Add((safeHtml ? "PASS" : "FAIL") + " cliphtml_header_only_and_overflow");
+                ok &= safeHtml;
             }
             catch (Exception e)
             {
@@ -355,6 +366,7 @@ namespace NewLanVncViewer
             return true;
         }
 
+
         /// <summary>2 色调色板 + 每行按 8 像素对齐的位图。</summary>
         static bool TestPalette2()
         {
@@ -401,6 +413,7 @@ namespace NewLanVncViewer
             return true;
         }
 
+
         /// <summary>gradient 反变换：全 0 差值应还原成全 0 像素。</summary>
         static bool TestGradient()
         {
@@ -419,6 +432,7 @@ namespace NewLanVncViewer
                 if (Pixel(fb, i % w, i / w) != 0) return false;
             return true;
         }
+
 
         /// <summary>control 低 4 位的重置掩码：第二个矩形重置流 0 后仍能正确解出。</summary>
         static bool TestStreamReset()
@@ -454,6 +468,7 @@ namespace NewLanVncViewer
             }
             return true;
         }
+
 
         /// <summary>JPEG 子编码：造一张纯红 JPEG，解码后按容差校验（有损，允许 ±16）。</summary>
         static bool TestJpeg()
@@ -491,6 +506,66 @@ namespace NewLanVncViewer
                 if (Math.Abs(fb.Pixels[off] - 0) > 16) return false;
                 if (Math.Abs(fb.Pixels[off + 1] - 0) > 16) return false;
                 if (Math.Abs(fb.Pixels[off + 2] - 255) > 16) return false;
+            }
+            return true;
+        }
+
+
+        /// <summary>VR-08: Tight 非法子编码 0x0A..0x0F 必须立即抛出 IOException，不可污染 zlib 流。</summary>
+        static bool TestTightInvalidSubencoding()
+        {
+            byte[] bad = new byte[] { 0xA0, 0x00, 0x00, 0x00 };
+            Framebuffer fb = new Framebuffer(4, 4);
+            try
+            {
+                new TightDecoder().Decode(new ArraySource(bad), fb, 0, 0, 4, 4);
+                return false;
+            }
+            catch (IOException) { return true; }
+        }
+
+        /// <summary>VR-03: ZRLE 恶意长 RLE（超像素数）必须在 ReadRunLength 循环内抛 IOException。</summary>
+        static bool TestZrleRunOverflow()
+        {
+            // sub=128 (plain RLE), 3 字节颜色 + 20 个 0xFF（5100+ 像素 >> 4x4=16 像素）
+            byte[] raw = new byte[1 + 3 + 20];
+            raw[0] = 128;
+            raw[1] = 1; raw[2] = 2; raw[3] = 3;
+            for (int i = 4; i < raw.Length; i++) raw[i] = 255;
+            byte[] z = Zlib(raw);
+            try
+            {
+                Zrle.DebugDecodeSingleTile(z, 4, 4);
+                return false;
+            }
+            catch (IOException) { return true; }
+        }
+
+        /// <summary>VR-01: 帧内收到 DesktopSize 调用 Resize 后，同帧像素必须在 EndFrame 发布到 DisplayPixels。</summary>
+        static bool TestFramebufferResizeInFrame()
+        {
+            Framebuffer fb = new Framebuffer(4, 4);
+            fb.BeginFrame();
+            fb.Resize(8, 8);
+            fb.Fill(5, 5, 1, 1, 0x00112233u);
+            fb.EndFrame();
+            int off = (5 * 8 + 5) * 4;
+            return fb.Width == 8 && fb.Height == 8
+                && fb.DisplayPixels[off] == 0x33
+                && fb.DisplayPixels[off + 1] == 0x22
+                && fb.DisplayPixels[off + 2] == 0x11;
+        }
+
+        /// <summary>VR-11 / VN-05: 控制端与被控端纯 C# DES 遇弱密钥不崩且输出严格一致。</summary>
+        static bool TestDesWeakKeyParity()
+        {
+            byte[] chal = Hex("A489C9790FB7C3CE2E56868C788641FC");
+            foreach (string pw in new string[] { "", "xxxxpppp", "AAAAAAAA" })
+            {
+                byte[] v = VncAuth.Response(pw, chal);
+                byte[] a = NewLanVnc.VncCrypto.RfbResponse(pw, chal);
+                if (v.Length != 16 || a.Length != 16) return false;
+                for (int i = 0; i < 16; i++) if (v[i] != a[i]) return false;
             }
             return true;
         }

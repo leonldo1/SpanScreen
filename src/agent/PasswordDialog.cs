@@ -32,7 +32,7 @@ namespace NewLanVnc
 
             Label lab = new Label();
             lab.Text = string.IsNullOrEmpty(label)
-                ? "新密码（6–8 位字母/数字，VNC 上限 8 位）："
+                ? "新密码（8 位字母与数字组合，不能纯数字）："
                 : label;
             lab.AutoSize = true;
             lab.Location = new Point(12, 12);
@@ -81,13 +81,13 @@ namespace NewLanVnc
                 Close();
                 return;
             }
-            bool valid = pw.Length >= 6 && pw.Length <= 8;
+            bool valid = pw.Length == PasswordPolicy.Length;
             if (valid)
                 foreach (char c in pw)
                     if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))) valid = false;
-            if (!valid)
+            if (!valid || PasswordPolicy.IsWeak(pw))
             {
-                MessageBox.Show(this, "请输入 6–8 位字母或数字。", "密码无效", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                MessageBox.Show(this, "请输入 8 位字母与数字组合（不能纯数字或全同字符）。", "密码无效", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
             Password = pw;

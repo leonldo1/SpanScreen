@@ -52,6 +52,9 @@ namespace NewLanVncViewer
                             int sy = xy & 0xF;
                             int sw = ((wh >> 4) & 0xF) + 1;
                             int sh = (wh & 0xF) + 1;
+                            // VR-09: 校验子矩形不越出当前 16x16 瓦片边界，防止污染相邻像素。
+                            if (sx + sw > tw || sy + sh > th)
+                                throw new System.IO.IOException("Hextile 子矩形越出瓦片边界");
                             fb.Fill(tileX + sx, tileY + sy, sw, sh, color);
                         }
                     }

@@ -129,25 +129,38 @@ namespace NewLanVncViewer
             List<string> lines = new List<string>();
             try
             {
-                System.Diagnostics.Process p = System.Diagnostics.Process.GetProcessById(pid);
-                lines.Add("watch=" + pid);
-                p.WaitForExit();
+                using (System.Diagnostics.Process p = System.Diagnostics.Process.GetProcessById(pid))
+                {
+                    lines.Add("watch=" + pid);
+                    p.WaitForExit();
+                }
                 lines.Add("target_exited");
                 // 控制端被强杀时引擎可能刚被 Job Object 结束，等钩子卸载后再拔屏。
                 Thread.Sleep(300);
-                bool ok = false;
-                for (int i = 0; i < 3 && !ok; i++)
+                // P2-35: 拆屏前必须先申请排他 VddLease，拿不到说明已有新会话合法接管虚拟屏，立即退出绝不误拆！
+                string busy;
+                using (VddLease lease = VddLease.TryAcquire("VDD看门狗清理", out busy))
                 {
-                    ok = VddController.DisableDisplay();
-                    lines.Add("disable_try" + i + "=" + ok);
-                    if (!ok) Thread.Sleep(500);
-                }
-                if (!ok && VddInstaller.IsAdmin)
-                {
-                    bool reboot;
-                    string error;
-                    bool removed = VddInstaller.Remove(out reboot, out error);
-                    lines.Add("remove=" + removed + " error=" + (error ?? ""));
+                    if (lease == null)
+                    {
+                        lines.Add("skip_busy=" + (busy ?? ""));
+                        Write("vddwatchdog.txt", lines);
+                        return 0;
+                    }
+                    bool ok = false;
+                    for (int i = 0; i < 3 && !ok; i++)
+                    {
+                        ok = VddController.DisableDisplay();
+                        lines.Add("disable_try" + i + "=" + ok);
+                        if (!ok) Thread.Sleep(500);
+                    }
+                    if (!ok && VddInstaller.IsAdmin)
+                    {
+                        bool reboot;
+                        string error;
+                        bool removed = VddInstaller.Remove(out reboot, out error);
+                        lines.Add("remove=" + removed + " error=" + (error ?? ""));
+                    }
                 }
                 Write("vddwatchdog.txt", lines);
                 return 0;

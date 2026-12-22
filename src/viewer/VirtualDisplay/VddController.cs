@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -151,14 +152,19 @@ namespace NewLanVncViewer
             return list.ToArray();
         }
 
+        /// <summary>精确匹配内置 MttVDD 虚拟显示设备，避免泛化匹配 "virtual display" 误伤 Parsec/Sunshine/Spacedesk（DN-08）。</summary>
+        internal static bool IsMttVddDevice(string name, string desc, string id)
+        {
+            string all = ((name ?? "") + "|" + (desc ?? "") + "|" + (id ?? "")).ToLowerInvariant();
+            return all.Contains("mttvdd") || all.Contains("mtt1337") || all.Contains("vdd by mtt");
+        }
+
         public static DisplayDevice? FindVddDevice()
         {
             DisplayDevice? fallback = null;
             foreach (DisplayDevice d in EnumDisplays())
             {
-                string all = (d.Name + "|" + d.String + "|" + d.Id).ToLowerInvariant();
-                if (!all.Contains("mttvdd") && !all.Contains("virtual display") &&
-                    !all.Contains("virtual display driver")) continue;
+                if (!IsMttVddDevice(d.Name, d.String, d.Id)) continue;
                 if (d.Attached) return d;       // 优先当前真正挂载的那一个，避免旧实例抢先
                 if (fallback == null) fallback = d;
             }
@@ -170,9 +176,7 @@ namespace NewLanVncViewer
             foreach (DisplayDevice d in EnumDisplays())
             {
                 if (!d.Attached) continue;
-                string all = (d.Name + "|" + d.String + "|" + d.Id).ToLowerInvariant();
-                if (all.Contains("mttvdd") || all.Contains("virtual display") ||
-                    all.Contains("virtual display driver"))
+                if (IsMttVddDevice(d.Name, d.String, d.Id))
                     return d;
             }
             return null;
@@ -271,6 +275,58 @@ namespace NewLanVncViewer
             r.X -= SystemInformation.VirtualScreen.Left;
             r.Y -= SystemInformation.VirtualScreen.Top;
             return r;
+        }
+
+        /// <summary>
+        /// 若设备节点 ROOT\MTTVDD\0000 已安装但处于被禁用状态（FindVddDevice()==null），
+        /// 尝试自动重新启用唤醒（管理员下静默唤醒，非管理员按 allowElevationPrompt 决定是否拉起 UAC）。
+        /// </summary>
+        public static bool EnsureDeviceEnabledForUse(bool allowElevationPrompt, out string error)
+        {
+            error = "";
+            if (!IsDevicePresent()) return false;
+            if (FindVddDevice() != null) return true;
+
+            Log.Write("vdd device present but disabled/detached, attempting reload");
+            if (VddInstaller.IsAdmin)
+            {
+                if (VddInstaller.Reload(out error)) return true;
+                return FindVddDevice() != null;
+            }
+            if (allowElevationPrompt)
+            {
+                if (VddElevation.Reload(out error)) return true;
+                return FindVddDevice() != null;
+            }
+            error = "虚拟显示设备当前处于禁用状态（请在设备管理器启用 Virtual Display Driver，或以管理员身份重试）";
+            return false;
+        }
+
+        /// <summary>
+        /// 启动/解锁时自动清扫无主的残留 MttVDD 幽灵副屏：
+        /// 仅在桌面确实挂载着 MttVDD 且能成功拿到排他租约（证明全机没有任何活跃扩展屏/协同/应用共享会话）
+        /// 时才执行分离清屏，绝不误伤正在使用虚拟屏的正常会话。
+        /// </summary>
+        public static bool CleanupOrphanedDisplay()
+        {
+            try
+            {
+                if (FindVddDisplay() == null) return false;
+                string busy;
+                using (VddLease lease = VddLease.TryAcquire("启动残留清理", out busy))
+                {
+                    if (lease == null) return false; // 另一会话正合法占用虚拟屏
+                    if (FindVddDisplay() == null) return false;
+                    bool ok = DisableDisplay();
+                    Log.Write("vdd orphan display cleanup ok=" + ok);
+                    return ok;
+                }
+            }
+            catch (Exception e)
+            {
+                Log.Write("vdd orphan cleanup err: " + e.Message);
+                return false;
+            }
         }
 
         /// <summary>确保虚拟屏处于启用状态（驱动已安装的前提下），并把指定分辨率排到右侧。</summary>
@@ -381,7 +437,7 @@ namespace NewLanVncViewer
             return r.Left < b.Right && r.Right > b.Left && r.Top < b.Bottom && r.Bottom > b.Top;
         }
 
-        /// <summary>尽量把 VDD 显示路径关掉（窗口会回到主屏）；返回是否成功。</summary>
+        /// <summary>尽量把 VDD 显示路径关掉（窗口会回到主屏）；必须同时校验提交步返回码与实际拔屏结果（DN-06）。</summary>
         public static bool DisableDisplay()
         {
             DisplayDevice? found = FindVddDisplay();
@@ -394,30 +450,53 @@ namespace NewLanVncViewer
             dm.dmPelsWidth = 0;
             dm.dmPelsHeight = 0;
             dm.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT;
-            // CDS_NORESET：写入注册表但不立刻应用，避免第一次 WM_DISPLAYCHANGE；
-            // 紧接着的全局 ChangeDisplaySettingsEx(null) 只触发一次显示变更，
-            // 降低 Chromium/Electron GPU 进程在热拔显示器瞬间挂起的概率。
             int rc = ChangeDisplaySettingsEx(found.Value.Name, ref dm, IntPtr.Zero,
                 CDS_UPDATEREGISTRY | CDS_NORESET, IntPtr.Zero);
+            int rc2 = -1;
             if (rc == DISP_CHANGE_SUCCESSFUL)
-                ChangeDisplaySettingsEx(null, IntPtr.Zero, IntPtr.Zero, 0, IntPtr.Zero);
-            Log.Write("vdd disable display " + found.Value.Name + " rc=" + rc);
-            return rc == DISP_CHANGE_SUCCESSFUL;
+                rc2 = ChangeDisplaySettingsEx(null, IntPtr.Zero, IntPtr.Zero, 0, IntPtr.Zero);
+            bool detached = false;
+            if (rc == DISP_CHANGE_SUCCESSFUL && rc2 == DISP_CHANGE_SUCCESSFUL)
+            {
+                for (int i = 0; i < 6; i++)
+                {
+                    if (FindVddDisplay() == null) { detached = true; break; }
+                    System.Threading.Thread.Sleep(80);
+                }
+            }
+            Log.Write("vdd disable display " + found.Value.Name + " rc=" + rc + " commit=" + rc2 + " detached=" + detached);
+            return detached;
         }
 
-        /// <summary>把 VDD 显示放到主屏右侧，并设置指定物理分辨率。</summary>
+        /// <summary>把 VDD 显示放到主屏右侧，并设置指定物理分辨率（DN-12: 实时读取 EnumDisplaySettings，避免 Screen.AllScreens 陈旧缓存重叠）。</summary>
         public static bool PlaceRightOfPrimary(int width, int height)
         {
             DisplayDevice? found = FindVddDisplay();
             if (found == null) found = FindVddDevice();
             if (found == null) return false;
             int left = 0;
-            foreach (Screen s in Screen.AllScreens)
+            bool foundAny = false;
+            foreach (DisplayDevice d in EnumDisplays())
             {
-                // 不能把 VDD 自己算进去：它已经激活时会把 x 推到自身右侧，虚拟桌面越拖越大。
-                if (string.Equals(s.DeviceName, found.Value.Name, StringComparison.OrdinalIgnoreCase))
+                if (!d.Attached) continue;
+                if (string.Equals(d.Name, found.Value.Name, StringComparison.OrdinalIgnoreCase))
                     continue;
-                if (s.Bounds.Right > left) left = s.Bounds.Right;
+                DEVMODE cur = new DEVMODE();
+                cur.dmSize = (short)Marshal.SizeOf(typeof(DEVMODE));
+                if (EnumDisplaySettings(d.Name, ENUM_CURRENT_SETTINGS, ref cur) && cur.dmPelsWidth > 0)
+                {
+                    int right = cur.dmPositionX + cur.dmPelsWidth;
+                    if (!foundAny || right > left) { left = right; foundAny = true; }
+                }
+            }
+            if (!foundAny)
+            {
+                foreach (Screen s in Screen.AllScreens)
+                {
+                    if (string.Equals(s.DeviceName, found.Value.Name, StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    if (s.Bounds.Right > left) left = s.Bounds.Right;
+                }
             }
 
             DEVMODE dm = new DEVMODE();
@@ -593,5 +672,170 @@ namespace NewLanVncViewer
         const uint SWP_NOACTIVATE = 0x0010;
         const uint SW_SHOWMINIMIZED = 2;
         const uint SW_SHOWMAXIMIZED = 3;
+    }
+
+    /// <summary>
+    /// 跨进程虚拟显示器（ROOT\MTTVDD\0000）排他租约锁（VS-03）：
+    /// 基于文件写独占锁（FileShare.Read），天然跨线程安全、跨进程互斥，且进程崩溃时由 Windows 内核自动释放。
+    /// 防止扩展屏、多屏协同与 AI 应用共享三模块互拆虚拟显示器或误把隔离窗口踢回物理主屏。
+    /// </summary>
+    internal sealed class VddLease : IDisposable
+    {
+        static readonly object ProcessLock = new object();
+        static string InProcessOwner;
+
+        readonly FileStream lockStream;
+        readonly string ownerName;
+        bool released;
+
+        VddLease(FileStream fs, string owner)
+        {
+            lockStream = fs;
+            ownerName = owner;
+        }
+
+        static string LeaseFilePath
+        {
+            get
+            {
+                string dir = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "NewLanVNC");
+                Directory.CreateDirectory(dir);
+                return Path.Combine(dir, "vdd.lease");
+            }
+        }
+
+        public static VddLease TryAcquire(string owner, out string busyReason)
+        {
+            busyReason = null;
+            string who = string.IsNullOrEmpty(owner) ? "其他会话" : owner;
+            lock (ProcessLock)
+            {
+                if (!string.IsNullOrEmpty(InProcessOwner))
+                {
+                    busyReason = "虚拟显示器正被「" + InProcessOwner + "」占用，请先结束该会话后再试";
+                    return null;
+                }
+                try
+                {
+                    string path = LeaseFilePath;
+                    FileStream fs = new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read);
+                    try
+                    {
+                        fs.SetLength(0);
+                        byte[] info = Encoding.UTF8.GetBytes(who);
+                        fs.Write(info, 0, info.Length);
+                        fs.Flush();
+                    }
+                    catch (Exception) { }
+                    InProcessOwner = who;
+                    return new VddLease(fs, who);
+                }
+                catch (IOException)
+                {
+                    string holder = ReadHolder();
+                    busyReason = "虚拟显示器正被「" + (string.IsNullOrEmpty(holder) ? "另一 SpanScreen 会话" : holder) +
+                        "」占用，请先结束该会话后再试";
+                    return null;
+                }
+                catch (Exception e)
+                {
+                    // P2-34: 严禁 fail-open 退化为进程内放行（目录/只读文件/ACL 故障时会导致多进程互拆活跃虚拟屏）
+                    busyReason = "无法获取虚拟显示器租约锁文件（已拒绝以防冲突）：" + e.Message;
+                    return null;
+                }
+            }
+        }
+
+        static string ReadHolder()
+        {
+            try
+            {
+                using (FileStream fs = new FileStream(LeaseFilePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                using (StreamReader sr = new StreamReader(fs, Encoding.UTF8))
+                    return (sr.ReadToEnd() ?? "").Trim();
+            }
+            catch (Exception) { return null; }
+        }
+
+        public void Dispose()
+        {
+            lock (ProcessLock)
+            {
+                if (released) return;
+                released = true;
+                if (string.Equals(InProcessOwner, ownerName, StringComparison.Ordinal))
+                    InProcessOwner = null;
+                try { if (lockStream != null) lockStream.Dispose(); } catch (Exception) { }
+                try { File.Delete(LeaseFilePath); } catch (Exception) { }
+            }
+        }
+    }
+
+    /// <summary>
+    /// 进程级原生媒体管线（NlvDxgiCapture.dll / NlvH264Decoder.dll）排他锁与全局序列化锁（CA-07 / DN-01）：
+    /// 两份 C++ DLL 在重编前均为模块全局状态，所有 C# 调用方必须先获取槽位并在同一静态锁内调用 P/Invoke，
+    /// 彻底消除单进程下扩展屏 / 多屏协同 / 应用共享并发互踩导致的原生 UAF 闪退。
+    /// </summary>
+    internal static class NativeMediaLock
+    {
+        public static readonly object CaptureCallLock = new object();
+        public static readonly object DecoderCallLock = new object();
+
+        static readonly object SlotLock = new object();
+        static string captureOwner;
+        static string decoderOwner;
+
+        public static bool IsDecoderBusy
+        {
+            get { lock (SlotLock) return decoderOwner != null; }
+        }
+
+        public sealed class Slot : IDisposable
+        {
+            readonly bool isCapture;
+            readonly string owner;
+            bool released;
+            internal Slot(bool capture, string who) { isCapture = capture; owner = who; }
+            public void Dispose()
+            {
+                lock (SlotLock)
+                {
+                    if (released) return;
+                    released = true;
+                    if (isCapture)
+                    {
+                        if (string.Equals(captureOwner, owner, StringComparison.Ordinal)) captureOwner = null;
+                    }
+                    else
+                    {
+                        if (string.Equals(decoderOwner, owner, StringComparison.Ordinal)) decoderOwner = null;
+                    }
+                }
+            }
+        }
+
+        public static Slot TryAcquireCapture(string owner, out string busyOwner)
+        {
+            busyOwner = null;
+            lock (SlotLock)
+            {
+                if (captureOwner != null) { busyOwner = captureOwner; return null; }
+                captureOwner = owner ?? "capture";
+                return new Slot(true, captureOwner);
+            }
+        }
+
+        public static Slot TryAcquireDecoder(string owner, out string busyOwner)
+        {
+            busyOwner = null;
+            lock (SlotLock)
+            {
+                if (decoderOwner != null) { busyOwner = decoderOwner; return null; }
+                decoderOwner = owner ?? "decoder";
+                return new Slot(false, decoderOwner);
+            }
+        }
     }
 }

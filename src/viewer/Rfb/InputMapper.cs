@@ -53,14 +53,14 @@ namespace NewLanVncViewer
             sym = 0;
             if (IsCharacterKey(key))
             {
-                int ch = CharOf(key);
-                if (ch < 0) return false;            // 死键：本机在等组合，别把基字符发过去
-                if (ch == 0)
+                int cp = CharOf(key);
+                if (cp < 0) return false;            // 死键：本机在等组合，别把基字符发过去
+                if (cp == 0)
                 {
                     sym = ToKeySym(key);             // 取不到字符时退回基字符（保持旧行为）
                     return sym != 0;
                 }
-                sym = CharKeySym((char)ch);
+                sym = CharKeySym(cp);
                 return true;
             }
             sym = ToKeySym(key);
@@ -94,10 +94,11 @@ namespace NewLanVncViewer
         }
 
         /// <summary>
-        /// 该键在本机当前状态下实际会打出的字符：>0 字符，0 没有字符，-1 死键。
-        /// 先清掉 Ctrl/Alt：它们会让 ToUnicodeEx 返回控制字符（Ctrl+A → 0x01），
-        /// 而快捷键的具体键正是要靠"字符 → VK"由服务端还原。
-        /// 代价：AltGr（Ctrl+Alt）产生的附加字符会退化为基字符，与旧实现一致，不构成回退。
+        /// VR-12: 该键在本机当前状态下实际会打出的 Unicode 码点：>0 码点，0 没有字符，-1 死键。
+        /// 1) 真正按下 Ctrl（非欧洲 AltGr = LCtrl+RAlt）时，对 A-Z 优先按虚拟键直接映射 ASCII 字母，
+        ///    保证非拉丁键盘布局（俄/阿/希/中等）下 Ctrl+C/V/A/Z 快捷键始终有效；
+        /// 2) 欧洲布局按下 AltGr（Ctrl+RAlt）时保留修饰态交给 ToUnicodeEx 产出 @/€/{/} 等字符；
+        /// 3) 正确合并 UTF-16 代理对，不再截断非 BMP 字符。
         /// </summary>
         static int CharOf(Key key)
         {
@@ -107,12 +108,30 @@ namespace NewLanVncViewer
             try
             {
                 if (!GetKeyboardState(state)) return 0;
-                state[VkControl] = 0;
-                state[VkLControl] = 0;
-                state[VkRControl] = 0;
-                state[VkMenu] = 0;
-                state[VLMenu] = 0;
-                state[VRMenu] = 0;
+                bool shiftDown = ((state[VkShift] | state[VkLShift] | state[VkRShift]) & 0x80) != 0;
+                bool ctrlDown = ((state[VkControl] | state[VkLControl] | state[VkRControl]) & 0x80) != 0;
+                bool rAltDown = (state[VRMenu] & 0x80) != 0;
+                bool lAltDown = (state[VLMenu] & 0x80) != 0;
+                bool isAltGr = ctrlDown && rAltDown && !lAltDown;
+
+                // 非 AltGr 的 Ctrl 组合键：优先按物理虚拟键映射 ASCII 字母/数字，避免非拉丁布局导致快捷键失效。
+                if (ctrlDown && !isAltGr)
+                {
+                    if (key >= Key.A && key <= Key.Z)
+                        return (shiftDown ? 'A' : 'a') + ((int)key - (int)Key.A);
+                    if (key >= Key.D0 && key <= Key.D9 && !shiftDown)
+                        return '0' + ((int)key - (int)Key.D0);
+                }
+
+                if (!isAltGr)
+                {
+                    state[VkControl] = 0;
+                    state[VkLControl] = 0;
+                    state[VkRControl] = 0;
+                    state[VkMenu] = 0;
+                    state[VLMenu] = 0;
+                    state[VRMenu] = 0;
+                }
                 // 键盘状态里高两位是修饰标记；只保留 Shift 与 CapsLock 的按下/锁定位。
                 state[VkShift] &= 0x80;
                 state[VkLShift] &= 0x80;
@@ -124,10 +143,14 @@ namespace NewLanVncViewer
                     buf, buf.Length, TounicodeNoStateChange, hkl);
                 if (n < 0) return -1;
                 if (n == 0) return 0;
-                char c = buf[0];
-                if (c < 0x20 || c == 0x7F) return 0;
-                if (c >= 0x80 && c < 0xA0) return 0;   // C1 控制字符区
-                return c;
+                int cp;
+                if (n >= 2 && char.IsHighSurrogate(buf[0]) && char.IsLowSurrogate(buf[1]))
+                    cp = char.ConvertToUtf32(buf[0], buf[1]);
+                else
+                    cp = buf[0];
+                if (cp < 0x20 || cp == 0x7F) return 0;
+                if (cp >= 0x80 && cp < 0xA0) return 0;   // C1 控制字符区
+                return cp;
             }
             catch (Exception)
             {
@@ -135,12 +158,12 @@ namespace NewLanVncViewer
             }
         }
 
-        /// <summary>字符 → keysym：Latin-1 就是自己；其余用 Unicode keysym，引擎走 KEYEVENTF_UNICODE。</summary>
-        static uint CharKeySym(char ch)
+        /// <summary>Unicode 码点 → RFB keysym：Latin-1 就是自己；其余用 0x01000000 + codepoint。</summary>
+        internal static uint CharKeySym(int cp)
         {
-            if (ch >= 0x20 && ch <= 0x7E) return ch;
-            if (ch >= 0xA0 && ch <= 0xFF) return ch;
-            return 0x01000000u | ch;
+            if (cp >= 0x20 && cp <= 0x7E) return (uint)cp;
+            if (cp >= 0xA0 && cp <= 0xFF) return (uint)cp;
+            return 0x01000000u + (uint)cp;
         }
 
         /// <summary>命名键的静态映射（与旧实现一致）。</summary>

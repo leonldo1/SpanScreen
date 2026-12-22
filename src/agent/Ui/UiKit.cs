@@ -195,6 +195,7 @@ namespace NewLanVnc
                 Recolor(root, "Background");
                 Recolor(root, "BorderBrush");
                 Recolor(root, "Foreground");
+                Recolor(root, "CaretBrush");
                 Recolor(root, "Fill");
                 Recolor(root, "Stroke");
             }
@@ -212,7 +213,7 @@ namespace NewLanVnc
             if (pi == null || !pi.CanWrite) return;
             SolidColorBrush sb = pi.GetValue(d, null) as SolidColorBrush;
             if (sb == null || !sb.IsFrozen) return;
-            string token = Theme.TokenForLightArgb((uint)((sb.Color.A << 24) | (sb.Color.R << 16)
+            string token = Theme.TokenForArgb((uint)((sb.Color.A << 24) | (sb.Color.R << 16)
                 | (sb.Color.G << 8) | sb.Color.B));
             if (token == null) return;
             pi.SetValue(d, Theme.Brush(token), null);

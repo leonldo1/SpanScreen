@@ -180,8 +180,9 @@ namespace NewLanVncViewer
 
         static bool IsVddName(string s)
         {
-            return s.Contains("mttvdd") || s.Contains("mtt1337") ||
-                   s.Contains("vdd by mtt") || s.Contains("virtual display");
+            // DN-08: 仅精确匹配 MttVDD 专属标识，避免误伤 Parsec/Sunshine/Spacedesk 等第三方虚拟屏
+            if (string.IsNullOrEmpty(s)) return false;
+            return s.Contains("mttvdd") || s.Contains("mtt1337") || s.Contains("vdd by mtt");
         }
 
         static byte[] ModeBytes(MODE_INFO mode)

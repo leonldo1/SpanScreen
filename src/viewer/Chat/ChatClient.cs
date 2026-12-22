@@ -30,16 +30,32 @@ namespace NewLanVncViewer
 
         readonly Queue<SendJob> sendQueue = new Queue<SendJob>();
         int currentSendId = -1;
-        volatile int cancelSendId = -1;
-        // 已发完的文件 id → 名字：用于接住 FileEnd 之后才到的 FileError
+        readonly HashSet<int> cancelledSendIds = new HashSet<int>();
+        // 已发完/正在发的文件 id → 名字：在 TypeFileBegin 之前即登记，避免小文件秒拒漏报（VR-10）
         readonly Dictionary<int, string> sentNames = new Dictionary<int, string>();
+        readonly HashSet<int> activeSendIds = new HashSet<int>();
+        readonly Dictionary<int, string> abortedSendReasons = new Dictionary<int, string>();
         readonly object sentLk = new object();
         readonly string receiveDir = ChatFiles.ReceiveDir;
         volatile bool running;
         int failFlag;
         int nextFileId = 1;
         bool pumping;
-        volatile int abortFileId = -1;
+        // VR-04: 将反向拖出拉取许可绑定到精确文件配额（消费即扣减）与 5 分钟时效，
+        // P1-05 / N01-2: 反向拖拽拉取许可严格区分单文件（一次性精确匹配）与目录（zip 一次性或有限子文件计数），杜绝单文件许可被当目录无限滥用。
+        sealed class PullPermit
+        {
+            public string ExactName;
+            public string ZipPrefix;
+            public bool IsDirectory;
+            public int RemainingDirFiles;
+            public long ExpireUtcTicks;
+        }
+        readonly object pullLk = new object();
+        readonly object recvLk = new object();
+        readonly List<PullPermit> pullPermits = new List<PullPermit>();
+        /// <summary>N01-5: 当前待确认文件的真实目标目录，供确认弹窗如实显示。</summary>
+        public string PendingReceiveDir { get; private set; }
         // 断点续传：v2 对端会就每个 FileBegin 回一个 Resume(id, offset)
         int peerVersion = 1;
         readonly object resumeLk = new object();
@@ -115,8 +131,8 @@ namespace NewLanVncViewer
                 if (status != 0)
                     throw new Exception("聊天通道认证失败（密码错误或服务端未升级）");
                 c.Stream.ReadTimeout = Timeout.Infinite;
-                // 发送侧不能无限等：文本发送在 UI 线程上，对端不读会把界面卡死。
-                c.Stream.WriteTimeout = 10000;
+                // N01-1: 45s 写超时（大于被控端 25s 高危文件确认弹窗），防止等待用户点击接收时触发 10s 写超时误断聊天通道。
+                c.Stream.WriteTimeout = 45000;
                 ChatClient cc = new ChatClient(c);
                 cc.running = true;
                 cc.reader.Start();
@@ -132,9 +148,8 @@ namespace NewLanVncViewer
         ChatClient(TlsConnection c)
         {
             conn = c;
-            // 发送侧兜底：SendText 在 UI 线程同步写，对端"活着但不读"时不能无限阻塞。
-            // 根治是发送排队列后台发送（V5.1.1），这里先保证最坏 10 秒后断开而不是冻界面。
-            try { c.Tcp.SendTimeout = 10000; } catch (Exception) { }
+            // N01-1: 与上方 Stream.WriteTimeout 对齐为 45s，容纳对端 25s 高危文件确认窗。
+            try { c.Tcp.SendTimeout = 45000; } catch (Exception) { }
             reader = new Thread(ReaderLoop);
             reader.IsBackground = true;
         }
@@ -168,11 +183,87 @@ namespace NewLanVncViewer
             Send(ChatProtocol.TypeDragOutProbe, new byte[0]);
         }
 
-        /// <summary>请被控端把这些路径的文件发过来（反向拖拽的拉取）。</summary>
-        public void SendPullFiles(string[] paths)
+        /// <summary>请被控端把这些路径的文件发过来（反向拖拽的拉取）；isDirs 区分单文件与目录许可。</summary>
+        public void SendPullFiles(string[] paths, bool[] isDirs = null)
         {
             if (paths == null || paths.Length == 0) return;
+            long now = DateTime.UtcNow.Ticks;
+            long exp = now + TimeSpan.FromMinutes(5).Ticks;
+            lock (pullLk)
+            {
+                pullPermits.RemoveAll(delegate(PullPermit p) { return p.ExpireUtcTicks <= now; });
+                for (int i = 0; i < paths.Length && pullPermits.Count < 256; i++)
+                {
+                    string raw = (paths[i] ?? "").TrimEnd('\\', '/');
+                    if (string.IsNullOrEmpty(raw)) continue;
+                    string leaf = Path.GetFileName(raw);
+                    if (string.IsNullOrEmpty(leaf)) continue;
+                    string safeLeaf = ChatFiles.SafeName(leaf);
+                    bool dirKind = (isDirs != null && i < isDirs.Length) ? isDirs[i] : false;
+                    PullPermit pm = new PullPermit();
+                    pm.ExactName = safeLeaf;
+                    pm.ZipPrefix = "nlv5_pull_" + safeLeaf + "_";
+                    pm.IsDirectory = dirKind;
+                    pm.RemainingDirFiles = dirKind ? 512 : 0;
+                    pm.ExpireUtcTicks = exp;
+                    pullPermits.Add(pm);
+                }
+            }
             Send(ChatProtocol.TypeFilePull, ChatFrames.BuildFilePull(paths));
+        }
+
+        public void ClearPullPermits()
+        {
+            lock (pullLk) pullPermits.Clear();
+        }
+
+        bool ConsumePullPermit(string safeName, string relPath)
+        {
+            long now = DateTime.UtcNow.Ticks;
+            string topDir = null;
+            if (!string.IsNullOrEmpty(relPath))
+            {
+                string norm = relPath.Replace('/', '\\').TrimStart('\\');
+                int sep = norm.IndexOf('\\');
+                if (sep > 0) topDir = ChatFiles.SafeName(norm.Substring(0, sep));
+            }
+            lock (pullLk)
+            {
+                pullPermits.RemoveAll(delegate(PullPermit p) { return p.ExpireUtcTicks <= now; });
+                for (int i = 0; i < pullPermits.Count; i++)
+                {
+                    PullPermit pm = pullPermits[i];
+                    if (!pm.IsDirectory)
+                    {
+                        // N01-2: 单文件许可仅允许无子目录的精确同名一次性消费，绝不当目录许可复用！
+                        if (string.IsNullOrEmpty(topDir) &&
+                            string.Equals(safeName, pm.ExactName, StringComparison.OrdinalIgnoreCase))
+                        {
+                            pullPermits.RemoveAt(i);
+                            return true;
+                        }
+                        continue;
+                    }
+                    bool matchZip = string.IsNullOrEmpty(topDir) &&
+                        safeName.StartsWith(pm.ZipPrefix, StringComparison.OrdinalIgnoreCase) &&
+                        safeName.EndsWith(".zip", StringComparison.OrdinalIgnoreCase);
+                    if (matchZip)
+                    {
+                        pullPermits.RemoveAt(i);
+                        return true;
+                    }
+                    bool matchTopDir = !string.IsNullOrEmpty(topDir) &&
+                        pm.RemainingDirFiles > 0 &&
+                        string.Equals(topDir, pm.ExactName, StringComparison.OrdinalIgnoreCase);
+                    if (matchTopDir)
+                    {
+                        pm.RemainingDirFiles--;
+                        if (pm.RemainingDirFiles <= 0) pullPermits.RemoveAt(i);
+                        return true;
+                    }
+                }
+                return false;
+            }
         }
 
         /// <summary>
@@ -242,9 +333,9 @@ namespace NewLanVncViewer
         public int CancelSend(int id)
         {
             if (id <= 0) return 0;
-            bool removed = false;
             lock (queueLk)
             {
+                bool removed = false;
                 if (sendQueue.Count > 0)
                 {
                     List<SendJob> keep = new List<SendJob>(sendQueue.Count);
@@ -259,11 +350,30 @@ namespace NewLanVncViewer
                         foreach (SendJob job in keep) sendQueue.Enqueue(job);
                     }
                 }
+                // 1 = 已从队列移除（不会再有事件）；2 = 正在发送（等 SendCancelled 事件）；0 = 已完成/找不到
+                if (removed) return 1;
+                if (currentSendId == id) { cancelledSendIds.Add(id); return 2; }
+                return 0;
             }
-            // 1 = 已从队列移除（不会再有事件）；2 = 正在发送（等 SendCancelled 事件）；0 = 已完成/找不到
-            if (removed) return 1;
-            if (currentSendId == id) { cancelSendId = id; return 2; }
-            return 0;
+        }
+
+        bool IsSendCancelled(int id)
+        {
+            lock (queueLk) return cancelledSendIds.Contains(id);
+        }
+
+        bool TakeSendAbortReason(int id, out string reason)
+        {
+            lock (sentLk)
+            {
+                if (abortedSendReasons.TryGetValue(id, out reason))
+                {
+                    abortedSendReasons.Remove(id);
+                    return true;
+                }
+            }
+            reason = null;
+            return false;
         }
 
         /// <summary>发送一帧；false = 通道已断/写失败（调用方据此决定是否保留草稿）。</summary>
@@ -281,8 +391,11 @@ namespace NewLanVncViewer
                 SendJob job;
                 lock (queueLk)
                 {
-                    if (sendQueue.Count == 0) { pumping = false; return; }
+                    if (sendQueue.Count == 0) { currentSendId = -1; pumping = false; return; }
                     job = sendQueue.Dequeue();
+                    // VR-10: 出队同时在 queueLk 内原子置 currentSendId，消除与 CancelSend 的竞态窗口。
+                    currentSendId = job.Id;
+                    cancelledSendIds.Remove(job.Id);
                 }
                 try { SendOneFile(job.Id, job.Path, job.DropX, job.DropY, job.RelPath); }
                 catch (Exception e)
@@ -290,6 +403,15 @@ namespace NewLanVncViewer
                     string name = Path.GetFileName(job.Path);
                     Action<int, string, string> h = SendFailed;
                     if (h != null) h(job.Id, name, e.Message);
+                }
+                finally
+                {
+                    lock (queueLk)
+                    {
+                        if (currentSendId == job.Id) currentSendId = -1;
+                        cancelledSendIds.Remove(job.Id);
+                    }
+                    lock (sentLk) activeSendIds.Remove(job.Id);
                 }
             }
         }
@@ -300,9 +422,21 @@ namespace NewLanVncViewer
             FileInfo fi = new FileInfo(path);
             if (!fi.Exists) throw new Exception("文件不存在");
             if (fi.Length > ChatProtocol.MaxFileSize) throw new Exception("文件超过 4GB");
-            currentSendId = id;
-            cancelSendId = -1;
             byte kind = ChatFiles.IsImage(fi.Name) ? (byte)1 : (byte)0;
+
+            // VR-10: 在发送 TypeFileBegin 之前先登记 sentNames 与 activeSendIds，
+            // 这样极小文件被对端秒拒时 TypeFileError 不会因未登记而被丢弃或误报成功。
+            lock (sentLk)
+            {
+                activeSendIds.Add(id);
+                abortedSendReasons.Remove(id);
+                sentNames[id] = fi.Name;
+                while (sentNames.Count > 64)
+                {
+                    foreach (int key in sentNames.Keys) { sentNames.Remove(key); break; }
+                }
+            }
+
             // 落点必须在 FileBegin 之前发：接收端据此把文件放进临时目录并在收完后执行拖放
             if (dropX != int.MinValue)
                 Send(ChatProtocol.TypeFileDrop, ChatFrames.BuildDrop(id, dropX, dropY));
@@ -334,17 +468,17 @@ namespace NewLanVncViewer
                 int n;
                 while ((n = fs.Read(buf, 0, buf.Length)) > 0)
                 {
-                    if (cancelSendId == id)
+                    if (IsSendCancelled(id))
                     {
-                        cancelSendId = -1;
                         // 通知对端删掉 .part，别让半截文件占着续传位
                         Send(ChatProtocol.TypeFileCancel, ChatFrames.BuildU32(id));
-                        currentSendId = -1;
                         Action<int, string> hc = SendCancelled;
                         if (hc != null) hc(id, fi.Name);
                         return;
                     }
-                    if (abortFileId == id) { abortFileId = -1; throw new Exception("对方拒绝接收文件"); }
+                    string abortReason;
+                    if (TakeSendAbortReason(id, out abortReason))
+                        throw new Exception(string.IsNullOrEmpty(abortReason) ? "对方拒绝接收文件" : abortReason);
                     if (!Send(ChatProtocol.TypeFileChunk, ChatFrames.BuildFileChunk(id, buf, n)))
                         throw new Exception("聊天通道已断开");
                     if (!running) throw new Exception("聊天通道已断开");
@@ -358,22 +492,21 @@ namespace NewLanVncViewer
                     }
                 }
             }
+            string preEndAbort;
+            if (TakeSendAbortReason(id, out preEndAbort))
+                throw new Exception(string.IsNullOrEmpty(preEndAbort) ? "对方拒绝接收文件" : preEndAbort);
             // 结束帧写失败时不能还报告"已发出"：对端根本不知道文件结束（F4）。
             if (!Send(ChatProtocol.TypeFileEnd, ChatFrames.BuildU32(id)))
                 throw new Exception("聊天通道已断开");
-            currentSendId = -1;
-            // 记下 id → 名字：FileEnd 之后对端仍可能回 FileError（改名/校验失败），
-            // 那属于"迟到的失败"，要能更新已经标为"已发出"的卡片。
-            lock (sentLk)
+            string postEndAbort;
+            if (TakeSendAbortReason(id, out postEndAbort))
             {
-                sentNames[id] = fi.Name;
-                while (sentNames.Count > 64)
-                {
-                    foreach (int key in sentNames.Keys) { sentNames.Remove(key); break; }
-                }
+                lock (sentLk) activeSendIds.Remove(id);
+                throw new Exception(string.IsNullOrEmpty(postEndAbort) ? "对方拒绝接收文件" : postEndAbort);
             }
             Action<int, string, string> done = SendDone;
             if (done != null) done(id, fi.Name, path);
+            lock (sentLk) activeSendIds.Remove(id);
         }
 
         void ReaderLoop()
@@ -394,6 +527,7 @@ namespace NewLanVncViewer
                 running = false;
                 // 重启续传前保留 .part 供续传；暂停续传期间不再复用，断线即清理本次残片
                 AbortReceive(ChatProtocol.ResumeSupported);
+                lock (relPaths) relPaths.Clear();
                 Fail("聊天通道已断开");
             }
         }
@@ -516,6 +650,7 @@ namespace NewLanVncViewer
                         // 对端取消的是它自己正在发的文件（= 本端正在接收的那个）。
                         // 只按 id 中止对应接收，不能误伤反方向同时进行的文件（F2）。
                         int cid = p != null && p.Length >= 4 ? ChatFrames.GetU32(p, 0) : -1;
+                        if (cid >= 0) { lock (relPaths) relPaths.Remove(cid); }
                         if (cid < 0 || cid == recvId) AbortReceive();
                         break;
                     }
@@ -537,20 +672,33 @@ namespace NewLanVncViewer
                         {
                             int fid = ChatFrames.GetU32(p, 0);
                             string msg = p.Length > 4 ? Encoding.UTF8.GetString(p, 4, p.Length - 4) : "对方拒绝接收";
+                            bool isActive;
                             string name = null;
-                            lock (sentLk) sentNames.TryGetValue(fid, out name);
-                            if (name != null)
+                            lock (sentLk)
+                            {
+                                isActive = activeSendIds.Contains(fid);
+                                if (isActive)
+                                {
+                                    // VN-02: 使用每文件 ID 独立集合记录拒收状态，防止多文件并发错误互相覆盖。
+                                    if (!abortedSendReasons.ContainsKey(fid))
+                                        abortedSendReasons[fid] = msg;
+                                }
+                                else if (sentNames.TryGetValue(fid, out name))
+                                {
+                                    sentNames.Remove(fid);
+                                }
+                                else
+                                {
+                                    // 尚未进入发送循环或提前收到拒收：同样记入集合
+                                    if (!abortedSendReasons.ContainsKey(fid))
+                                        abortedSendReasons[fid] = msg;
+                                }
+                            }
+                            if (!isActive && name != null)
                             {
                                 // 文件已发完，这是迟到的保存/校验失败：把"已发出"改回失败
                                 Action<int, string, string> rej = SendRejected;
                                 if (rej != null) rej(fid, name, msg);
-                            }
-                            else
-                            {
-                                // 对端保存"本端发出的文件"失败：只让发送循环停手。
-                                // 绝不能 AbortReceive——id 空间两端独立，可能正好撞上正在接收的文件，
-                                // 把反方向的 B 一起中断（F2）。
-                                abortFileId = fid;
                             }
                         }
                         break;
@@ -593,18 +741,70 @@ namespace NewLanVncViewer
                     else { TryDelete(targetPart); TryDelete(targetPart + ".meta"); }
                 }
 
-                // 只有从头接收才需要确认（续传说明上次已经确认过这个文件）
+                bool pulled = false;
+                string pendingRel;
+                lock (relPaths) relPaths.TryGetValue(id, out pendingRel);
+                // N01-5: 在确认前预先计算目标落盘目录，使确认框如实显示实际落盘位置
+                string resolvedDir = receiveDir;
                 if (offset == 0)
                 {
-                    Func<string, long, bool> confirm = ConfirmReceive;
-                    // confirm == null 时放行：反向拖拽/剪贴板/未开聊天窗的场景没有确认回调，
-                    // 原来的写法会静默拒收 .bat/.exe/>10MB 文件，界面上只能干等超时。
-                    if (confirm != null && ChatFiles.NeedsConfirm(safeName, size) && !confirm(safeName, size))
+                    pulled = ConsumePullPermit(safeName, pendingRel);
+                    if (!string.IsNullOrEmpty(pendingRel))
                     {
-                        Send(ChatProtocol.TypeFileError, ChatFrames.BuildError(id, "对方拒绝接收文件"));
-                        Action<string> rej = ReceiveFailed;
-                        if (rej != null) rej("已拒绝接收：" + safeName);
-                        return;
+                        string relDir = Path.GetDirectoryName(pendingRel.Replace('/', '\\')) ?? "";
+                        string[] rootParts = relDir.Split(
+                            new char[] { '\\' }, StringSplitOptions.RemoveEmptyEntries);
+                        if (rootParts.Length > 0 && pulled)
+                        {
+                            string actual = ResolveFolderRoot(rootParts[0]);
+                            string subRel = rootParts.Length > 1
+                                ? (actual + "\\" + string.Join("\\", rootParts, 1, rootParts.Length - 1))
+                                : actual;
+                            resolvedDir = ChatFiles.SafeJoinUnder(
+                                Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), subRel);
+                        }
+                        else if (rootParts.Length > 0)
+                        {
+                            resolvedDir = ChatFiles.SafeJoinUnder(receiveDir, relDir);
+                        }
+                        if (resolvedDir == null)
+                        {
+                            lock (relPaths) relPaths.Remove(id);
+                            Send(ChatProtocol.TypeFileError, ChatFrames.BuildError(id, "目标路径不合法"));
+                            Action<string> bad = ReceiveFailed;
+                            if (bad != null) bad("目标路径不合法：" + safeName);
+                            return;
+                        }
+                    }
+
+                    Func<string, long, bool> confirm = ConfirmReceive;
+                    bool highRisk = ChatFiles.NeedsConfirm(safeName, 0);
+                    bool largeFile = size > 10L * 1024 * 1024;
+                    // P1-05 + N01-4: 高危可执行/脚本文件即使匹配拉取许可也必须显式确认；
+                    // 非高危大文件若本端主动拉取（pulled=true）则直接放行，否则需经确认。
+                    if (highRisk || largeFile)
+                    {
+                        PendingReceiveDir = resolvedDir;
+                        bool allowed;
+                        try
+                        {
+                            if (highRisk)
+                                allowed = (confirm != null && confirm(safeName, size));
+                            else
+                                allowed = pulled || (confirm != null && confirm(safeName, size));
+                        }
+                        finally { PendingReceiveDir = null; }
+                        if (!allowed)
+                        {
+                            lock (relPaths) relPaths.Remove(id);
+                            string denyMsg = highRisk
+                                ? ("已拒绝接收高危文件：" + safeName)
+                                : ("请先打开聊天窗口再接收大文件：" + safeName);
+                            Send(ChatProtocol.TypeFileError, ChatFrames.BuildError(id, "对方拒绝接收文件"));
+                            Action<string> rej = ReceiveFailed;
+                            if (rej != null) rej(denyMsg);
+                            return;
+                        }
                     }
                 }
 
@@ -615,37 +815,8 @@ namespace NewLanVncViewer
                 }
                 else
                 {
-                    string dir = receiveDir;
-                    string rel;
-                    lock (relPaths) relPaths.TryGetValue(id, out rel);
-                    if (!string.IsNullOrEmpty(rel))
-                    {
-                        // 反向递归目录：落到当前用户桌面下，保持目录树；绝对路径/UNC/ADS 一律拒绝
-                        string relDir = Path.GetDirectoryName(rel.Replace('/', '\\')) ?? "";
-                        // 顶层目录同名时整份换新根（保留内部相对路径），而不是逐个文件改名（F10）。
-                        string[] rootParts = relDir.Split(
-                            new char[] { '\\' }, StringSplitOptions.RemoveEmptyEntries);
-                        if (rootParts.Length > 0)
-                        {
-                            string actual = ResolveFolderRoot(rootParts[0]);
-                            if (rootParts.Length > 1)
-                                relDir = actual + "\\" + string.Join("\\",
-                                    rootParts, 1, rootParts.Length - 1);
-                            else
-                                relDir = actual;
-                        }
-                        dir = ChatFiles.SafeJoinUnder(
-                            Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), relDir);
-                        if (dir == null)
-                        {
-                            Send(ChatProtocol.TypeFileError, ChatFrames.BuildError(id, "目标路径不合法"));
-                            Action<string> bad = ReceiveFailed;
-                            if (bad != null) bad("目标路径不合法：" + safeName);
-                            return;
-                        }
-                        Directory.CreateDirectory(dir);
-                    }
-                    recvFinal = ChatFiles.UniquePath(dir, recvName);
+                    Directory.CreateDirectory(resolvedDir);
+                    recvFinal = ChatFiles.UniquePath(resolvedDir, recvName);
                     recvPart = recvFinal + ".part";
                 }
 
@@ -664,6 +835,7 @@ namespace NewLanVncViewer
             catch (Exception e)
             {
                 recvId = -1;
+                lock (relPaths) relPaths.Remove(id);
                 Action<string> h = ReceiveFailed;
                 if (h != null) h(e.Message);
                 // 带上原因：否则对端只能显示"对方拒绝接收"，看不出是磁盘/权限问题
@@ -783,6 +955,7 @@ namespace NewLanVncViewer
                 if (recvWritten != recvSize)
                 {
                     try { if (File.Exists(recvPart)) File.Delete(recvPart); } catch (Exception) { }
+                    TryDelete(recvPart + ".meta");
                     Send(ChatProtocol.TypeFileError, ChatFrames.BuildU32(recvId));
                     Action<string> hf = ReceiveFailed;
                     if (hf != null)
@@ -793,6 +966,8 @@ namespace NewLanVncViewer
                     final = ChatFiles.UniquePath(Path.GetDirectoryName(final) ?? receiveDir, name);
                 File.Move(recvPart, final);
                 TryDelete(recvPart + ".meta");
+                // UI-12: 为网络接收落盘的文件写入 MOTW（ZoneId=3）安全标记。
+                ChatFiles.ApplyMarkOfTheWeb(final);
                 Send(ChatProtocol.TypeFileAck, ChatFrames.BuildAck(recvId, recvWritten));
                 Action<string, string> h = FileReceived;
                 if (h != null) h(name, final);
@@ -804,6 +979,7 @@ namespace NewLanVncViewer
                 Action<string> h = ReceiveFailed;
                 if (h != null) h(e.Message);
                 try { if (recvPart != null && File.Exists(recvPart)) File.Delete(recvPart); } catch (Exception) { }
+                if (recvPart != null) TryDelete(recvPart + ".meta");
             }
             finally
             {
@@ -818,17 +994,22 @@ namespace NewLanVncViewer
 
         void AbortReceive(bool keepPart = false)
         {
-            try { if (recvStream != null) recvStream.Close(); } catch (Exception) { }
-            recvStream = null;
-            if (!keepPart)
+            lock (recvLk)
             {
-                try { if (recvPart != null && File.Exists(recvPart)) File.Delete(recvPart); } catch (Exception) { }
-                try { if (recvPart != null && File.Exists(recvPart + ".meta")) File.Delete(recvPart + ".meta"); } catch (Exception) { }
+                int curId = recvId;
+                try { if (recvStream != null) recvStream.Close(); } catch (Exception) { }
+                recvStream = null;
+                if (!keepPart)
+                {
+                    try { if (recvPart != null && File.Exists(recvPart)) File.Delete(recvPart); } catch (Exception) { }
+                    try { if (recvPart != null && File.Exists(recvPart + ".meta")) File.Delete(recvPart + ".meta"); } catch (Exception) { }
+                }
+                if (curId >= 0) { lock (relPaths) relPaths.Remove(curId); }
+                recvId = -1;
+                recvPart = null;
+                recvFinal = null;
+                recvName = null;
             }
-            recvId = -1;
-            recvPart = null;
-            recvFinal = null;
-            recvName = null;
         }
 
         void Fail(string message)
@@ -855,8 +1036,9 @@ namespace NewLanVncViewer
         {
             Interlocked.Exchange(ref failFlag, 1);
             running = false;
-            AbortReceive();
+            // 先断开底层连接打断 ReaderLoop，再清理接收残片（recvLk 串行防并发写流异常）。
             try { conn.Dispose(); } catch (Exception) { }
+            AbortReceive();
         }
     }
 }

@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.IO;
 
 namespace NewLanVncViewer
@@ -12,27 +13,52 @@ namespace NewLanVncViewer
 
         public static void Decode(RfbClient client, Framebuffer fb, int x, int y, int w, int h)
         {
+            long frameBudget = IntPtr.Size >= 8 ? (192L * 1024 * 1024) : (96L * 1024 * 1024);
+            Decode(client, fb, x, y, w, h, ref frameBudget, null);
+        }
+
+        public static void Decode(RfbClient client, Framebuffer fb, int x, int y, int w, int h,
+            ref long frameDecompressedBudget, Stopwatch frameWatch = null)
+        {
+            // P2-09 + N03-1: 64 位放宽压缩输入上限至 144MB（覆盖 8192x4320 高熵帧 ~122.7MB），32 位 72MB
+            int maxCompressed = IntPtr.Size >= 8 ? (144 * 1024 * 1024) : (72 * 1024 * 1024);
             int length = (int)client.ReadU32();
-            if (length < 0 || length > 16 * 1024 * 1024)
+            if (length < 0 || length > maxCompressed)
                 throw new Exception("ZRLE 压缩数据长度无效");
             if (length == 0) return;
 
             byte[] compressed = client.ZrleCompressed(length);
             client.ReadExact(compressed, 0, length);
-            // 该矩形解压后的理论上限：raw tile（4 字节 CPIXEL 预留）+ 子编码/调色板开销。
-            // 再设 64MB 安全上限，防止解压炸弹；正常桌面矩形远小于此值。
-            int tiles = ((w + 63) / 64) * ((h + 63) / 64);
-            long need = (long)w * h * 4 + (long)tiles * 17 + 64;
-            int budget = (int)Math.Min(need, 64L * 1024 * 1024);
+            // P2-09 + N03-1: RFC 6143 §7.7.6 plain-RLE 最坏每像素 4B；
+            // 64 位单矩形上限 160MB，32 位 72MB（覆盖允许最大 4096x4096 plain-RLE 约 67.11MB）。
+            long tiles = (long)((w + 63) / 64) * ((h + 63) / 64);
+            long need = (long)w * h * 4L + tiles * 17L + 64L;
+            long maxRect = IntPtr.Size >= 8 ? (160L * 1024 * 1024) : (72L * 1024 * 1024);
+            long limit = Math.Min(need, maxRect);
+            if (frameDecompressedBudget <= 0)
+                throw new IOException("ZRLE 单帧解压总数据超出安全上限");
+            if (limit > frameDecompressedBudget) limit = frameDecompressedBudget;
+            int budget = (int)Math.Min(limit, int.MaxValue);
             client.Zlib.Feed(compressed, length, budget);
+            frameDecompressedBudget -= client.Zlib.LastOutputLength;
+            if (frameDecompressedBudget < 0)
+                throw new IOException("ZRLE 单帧解压总数据超出安全上限");
 
             if (tile == null) tile = new byte[64 * 64 * 4];
             ZReader reader = new ZReader(client.Zlib);
 
+            // R3-03-1: 墙钟仅在压缩数据读完并开始像素解码后计时且给足 15s 兜底，
+            // 主防放大由 RfbClient.maxFramePixels（几百毫秒截断恶意重复矩形）承担，绝不误杀合法 7680x3000 高熵首屏！
+            Stopwatch tileWatch = Stopwatch.StartNew();
+            int tileCount = 0;
             for (int ty = 0; ty < h; ty += 64)
             {
                 for (int tx = 0; tx < w; tx += 64)
                 {
+                    if (((tileCount & 63) == 0) &&
+                        (tileWatch.ElapsedMilliseconds > 15000 || (frameWatch != null && frameWatch.ElapsedMilliseconds > 20000)))
+                        throw new IOException("ZRLE 单帧解码耗时超出安全上限");
+                    tileCount++;
                     int tw = Math.Min(64, w - tx);
                     int th = Math.Min(64, h - ty);
                     int sub = reader.ReadByte();
@@ -91,8 +117,7 @@ namespace NewLanVncViewer
                 while (p < pixels)
                 {
                     uint color = ReadCPixel(r);
-                    int run = ReadRunLength(r);
-                    if (p + run > pixels) throw new Exception("ZRLE plain RLE 长度越界");
+                    int run = ReadRunLength(r, pixels - p);
                     for (int i = 0; i < run; i++) WritePixel(dst, p++, color);
                 }
                 return;
@@ -110,10 +135,10 @@ namespace NewLanVncViewer
                     if ((b & 0x80) != 0)
                     {
                         b &= 0x7F;
-                        run = ReadRunLength(r);
+                        run = ReadRunLength(r, pixels - p);
                     }
                     if (b >= paletteSize) throw new Exception("ZRLE 调色板 RLE 索引越界");
-                    if (p + run > pixels) throw new Exception("ZRLE 调色板 RLE 长度越界");
+                    if (run > pixels - p) throw new Exception("ZRLE 调色板 RLE 长度越界");
                     uint color = palette[b];
                     for (int i = 0; i < run; i++) WritePixel(dst, p++, color);
                 }
@@ -122,16 +147,30 @@ namespace NewLanVncViewer
             throw new Exception("不支持的 ZRLE 子编码：" + sub);
         }
 
-        static int ReadRunLength(ZReader r)
+        static int ReadRunLength(ZReader r, int maxRun)
         {
+            // VR-03: 循环内即时校验上限，杜绝连续 0xFF 累加造成 32 位整型溢出绕过边界检查。
             int total = 0;
             int delta;
             do
             {
                 delta = r.ReadByte();
+                if (delta > maxRun - 1 - total)
+                    throw new IOException("ZRLE run length overflow");
                 total += delta;
             } while (delta == 255);
             return total + 1;
+        }
+
+        /// <summary>离线自检用（VR-03）：直接喂一个 zlib 压缩的 ZRLE 单瓦片以校验越界/溢出防御。</summary>
+        internal static void DebugDecodeSingleTile(byte[] zlibBytes, int tw, int th)
+        {
+            ZlibDecoder z = new ZlibDecoder();
+            z.Feed(zlibBytes, zlibBytes.Length, 1024 * 1024);
+            ZReader r = new ZReader(z);
+            byte[] dst = new byte[tw * th * 4];
+            int sub = r.ReadByte();
+            DecodeTile(r, dst, tw, th, sub);
         }
 
         static uint ReadCPixel(ZReader r)

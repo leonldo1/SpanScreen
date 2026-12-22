@@ -29,9 +29,12 @@ namespace NewLanVncViewer
             "WrapperPort", "RfbPort", "Password", "PasswordViewOnly",
             "AcceptRfbConnections", "UseVncAuthentication", "UseControlAuthentication",
             "AlwaysShared", "NeverShared", "DisconnectClients", "LoopbackOnly", "AllowLoopback",
-            "RunControlInterface", "RemoveWallpaper", "QueryConnect", "IdleTimeout", "PollingInterval"
+            "RunControlInterface", "RemoveWallpaper", "QueryConnect", "IdleTimeout", "PollingInterval",
+            "EnableFileTransfers", "BlockRemoteInput"
         };
-        static Mutex instanceMutex;
+        // DN-10: 互斥锁改为实例字段并带归属标志，防止第二路失败会话跨实例销毁第一路活跃锁
+        Mutex instanceMutex;
+        bool ownsMutex;
         NativeProcess proc;
         IntPtr job;
         List<RegValue> backup;
@@ -40,6 +43,42 @@ namespace NewLanVncViewer
         public string Password { get; private set; }       // 发给 B 的只读密码
         string mainPassword;                                // 只留在主机的完整控制密码
         public bool Running { get { return proc != null && !proc.HasExited; } }
+
+        static string BackupFilePath
+        {
+            get
+            {
+                string dir = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "NewLanVNC");
+                Directory.CreateDirectory(dir);
+                return Path.Combine(dir, "hostengine_reg_backup.dat");
+            }
+        }
+
+        /// <summary>DN-10: 启动期自动恢复上次硬崩溃遗留的 HKCU\Engine 备份，避免随机回环端口永久污染工作台。</summary>
+        public static void RecoverCrashedBackupIfNeeded()
+        {
+            try
+            {
+                string path = BackupFilePath;
+                if (!File.Exists(path)) return;
+                // 若当前已有活跃 HostEngine 互斥锁说明正在正常使用，不可覆盖。
+                bool createdNew;
+                using (Mutex probe = new Mutex(false, "Local\\NewLanVncHostEngine", out createdNew))
+                {
+                    if (!createdNew) return;
+                }
+                List<RegValue> loaded = LoadBackupFromDisk(path);
+                if (loaded != null)
+                {
+                    ApplyBackupToRegistry(loaded);
+                    Log.Write("host engine recovered crashed registry backup");
+                }
+                try { File.Delete(path); } catch (Exception) { }
+            }
+            catch (Exception) { }
+        }
 
         sealed class RegValue
         {
@@ -57,19 +96,43 @@ namespace NewLanVncViewer
 
                 // 只允许一个"扩展屏主机引擎"：用命名互斥体挡住第二个会话。
                 bool createdNew;
-                instanceMutex = new Mutex(true, "Local\\NewLanVncHostEngine", out createdNew);
+                Mutex m = new Mutex(true, "Local\\NewLanVncHostEngine", out createdNew);
                 if (!createdNew)
                 {
+                    try { m.Close(); } catch (Exception) { }
                     error = "本机采集引擎已在运行（另一个扩展屏会话），请先退出那个会话";
                     return false;
                 }
-                // 被控端的服务引擎（SYSTEM / ProgramData）允许并存；别的用户态引擎仍然拒绝。
-                foreach (Process p in Process.GetProcessesByName("tvnserver"))
+                instanceMutex = m;
+                ownsMutex = true;
+                // 若上次进程硬崩溃留下注册表备份，先原地复原再记本次干净快照。
+                try
                 {
-                    if (IsServiceEngine(p)) continue;
-                    error = "主机上已有另一个用户态 TightVNC 引擎在运行（PID " + p.Id + "），请先停止它";
-                    ReleaseInstance();
-                    return false;
+                    string bp = BackupFilePath;
+                    if (File.Exists(bp))
+                    {
+                        List<RegValue> prev = LoadBackupFromDisk(bp);
+                        if (prev != null) ApplyBackupToRegistry(prev);
+                        File.Delete(bp);
+                    }
+                }
+                catch (Exception) { }
+
+                // 被控端的服务引擎（SYSTEM / ProgramData）允许并存；别的用户态引擎仍然拒绝。
+                Process[] tvnProcs = Process.GetProcessesByName("tvnserver");
+                try
+                {
+                    for (int i = 0; i < tvnProcs.Length; i++)
+                    {
+                        if (IsServiceEngine(tvnProcs[i])) continue;
+                        error = "主机上已有另一个用户态 TightVNC 引擎在运行（PID " + tvnProcs[i].Id + "），请先停止它";
+                        ReleaseInstance();
+                        return false;
+                    }
+                }
+                finally
+                {
+                    for (int i = 0; i < tvnProcs.Length; i++) { try { tvnProcs[i].Dispose(); } catch (Exception) { } }
                 }
 
                 string engine = EnginePackage.Ensure();
@@ -140,18 +203,19 @@ namespace NewLanVncViewer
             catch (Exception) { return true; }
         }
 
-        static void ReleaseInstance()
+        void ReleaseInstance()
         {
-            try
+            if (instanceMutex != null)
             {
-                if (instanceMutex != null)
+                try
                 {
-                    instanceMutex.ReleaseMutex();
-                    instanceMutex.Close();
+                    if (ownsMutex) instanceMutex.ReleaseMutex();
                 }
+                catch (Exception) { }
+                try { instanceMutex.Close(); } catch (Exception) { }
+                instanceMutex = null;
             }
-            catch (Exception) { }
-            instanceMutex = null;
+            ownsMutex = false;
         }
 
         static int FreePort()
@@ -197,28 +261,38 @@ namespace NewLanVncViewer
             backup = new List<RegValue>();
             using (RegistryKey k = Registry.CurrentUser.OpenSubKey(KeyPath))
             {
-                if (k == null) return;
-                foreach (string name in ManagedValues)
+                if (k != null)
                 {
-                    object v = k.GetValue(name);
-                    if (v == null) continue;
-                    RegValue rv = new RegValue();
-                    rv.Name = name;
-                    rv.Value = v;
-                    rv.Kind = k.GetValueKind(name);
-                    backup.Add(rv);
+                    foreach (string name in ManagedValues)
+                    {
+                        object v = k.GetValue(name);
+                        if (v == null) continue;
+                        RegValue rv = new RegValue();
+                        rv.Name = name;
+                        rv.Value = v;
+                        rv.Kind = k.GetValueKind(name);
+                        backup.Add(rv);
+                    }
                 }
             }
+            SaveBackupToDisk(backup);
         }
 
         void RestoreSettings()
         {
-            // 从未写过设置（例如对方还没授权扩展屏就失败、引擎根本没启动）：
-            // 这里什么都不能动，否则会把本机已保存的协助端口/仅查看密码当作"原本不存在"删掉（S7）。
             if (!settingsApplied) return;
             settingsApplied = false;
-            // 只还原我们自己写过的那几个值：整键清空/删除会把被控端写在这个键里的
-            // "仅查看密码"、端口显示值一起抹掉。
+            ApplyBackupToRegistry(backup);
+            try
+            {
+                string bp = BackupFilePath;
+                if (File.Exists(bp)) File.Delete(bp);
+            }
+            catch (Exception) { }
+        }
+
+        static void ApplyBackupToRegistry(List<RegValue> list)
+        {
             try
             {
                 using (RegistryKey k = Registry.CurrentUser.CreateSubKey(KeyPath))
@@ -227,9 +301,9 @@ namespace NewLanVncViewer
                     foreach (string name in ManagedValues)
                     {
                         RegValue old = null;
-                        if (backup != null)
+                        if (list != null)
                         {
-                            foreach (RegValue v in backup)
+                            foreach (RegValue v in list)
                             {
                                 if (v.Name == name) { old = v; break; }
                             }
@@ -240,6 +314,83 @@ namespace NewLanVncViewer
                 }
             }
             catch (Exception) { }
+        }
+
+        static void SaveBackupToDisk(List<RegValue> list)
+        {
+            try
+            {
+                using (MemoryStream ms = new MemoryStream())
+                using (BinaryWriter w = new BinaryWriter(ms, Encoding.UTF8))
+                {
+                    int n = list == null ? 0 : list.Count;
+                    w.Write(n);
+                    for (int i = 0; i < n; i++)
+                    {
+                        RegValue rv = list[i];
+                        w.Write(rv.Name ?? "");
+                        w.Write((int)rv.Kind);
+                        if (rv.Kind == RegistryValueKind.DWord)
+                        {
+                            w.Write((int)rv.Value);
+                        }
+                        else if (rv.Kind == RegistryValueKind.Binary)
+                        {
+                            byte[] b = rv.Value as byte[] ?? new byte[0];
+                            w.Write(b.Length);
+                            w.Write(b);
+                        }
+                        else
+                        {
+                            w.Write(rv.Value != null ? rv.Value.ToString() : "");
+                        }
+                    }
+                    byte[] enc = ProtectedData.Protect(ms.ToArray(), null, DataProtectionScope.CurrentUser);
+                    string path = BackupFilePath;
+                    string tmp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                    File.WriteAllBytes(tmp, enc);
+                    try
+                    {
+                        if (File.Exists(path)) File.Replace(tmp, path, null);
+                        else File.Move(tmp, path);
+                    }
+                    finally { try { if (File.Exists(tmp)) File.Delete(tmp); } catch (Exception) { } }
+                }
+            }
+            catch (Exception) { }
+        }
+
+        static List<RegValue> LoadBackupFromDisk(string path)
+        {
+            try
+            {
+                byte[] enc = File.ReadAllBytes(path);
+                byte[] plain = ProtectedData.Unprotect(enc, null, DataProtectionScope.CurrentUser);
+                List<RegValue> list = new List<RegValue>();
+                using (MemoryStream ms = new MemoryStream(plain))
+                using (BinaryReader r = new BinaryReader(ms, Encoding.UTF8))
+                {
+                    int n = r.ReadInt32();
+                    if (n < 0 || n > 64) return null;
+                    for (int i = 0; i < n; i++)
+                    {
+                        RegValue rv = new RegValue();
+                        rv.Name = r.ReadString();
+                        rv.Kind = (RegistryValueKind)r.ReadInt32();
+                        if (rv.Kind == RegistryValueKind.DWord) rv.Value = r.ReadInt32();
+                        else if (rv.Kind == RegistryValueKind.Binary)
+                        {
+                            int blen = r.ReadInt32();
+                            if (blen < 0 || blen > 65536) return null;
+                            rv.Value = r.ReadBytes(blen);
+                        }
+                        else rv.Value = r.ReadString();
+                        list.Add(rv);
+                    }
+                }
+                return list;
+            }
+            catch (Exception) { return null; }
         }
 
         void WriteSettings()
@@ -270,6 +421,8 @@ namespace NewLanVncViewer
                 // 多显卡时 TightVNC 的 DXGI 抓屏会回退到 GDI 轮询；默认 1000ms 会让
                 // 拖窗旧位置整整 1 秒不重绘（纸牌残影）。30ms 是引擎允许的最小值。
                 k.SetValue("PollingInterval", 30, RegistryValueKind.DWord);
+                k.SetValue("EnableFileTransfers", 0, RegistryValueKind.DWord);
+                k.SetValue("BlockRemoteInput", 1, RegistryValueKind.DWord);
             }
         }
 

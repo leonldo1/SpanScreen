@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Text;
 
 namespace NewLanVncViewer
@@ -17,7 +18,7 @@ namespace NewLanVncViewer
         /// 本版是否参与断点续传。v2 的续传只比"文件名 + 大小"，同名同大小但内容变化会拼接，
         /// 属数据损坏风险，因此暂停；V5.2 用内容哈希 + 接收端校验通过后再改名的方式恢复。
         /// </summary>
-        public const bool ResumeSupported = false;
+        public static readonly bool ResumeSupported = false;
         public const byte TypeOpen = 0x01;
         public const byte TypeAccept = 0x02;
         public const byte TypeClose = 0x03;
@@ -297,19 +298,114 @@ namespace NewLanVncViewer
 
     internal static class ChatFiles
     {
+        static string StripBidiAndControls(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            StringBuilder sb = null;
+            for (int i = 0; i < s.Length; i++)
+            {
+                char c = s[i];
+                bool bad = (c >= '\u202A' && c <= '\u202E') || (c >= '\u2066' && c <= '\u2069')
+                    || c == '\u200E' || c == '\u200F' || c == '\u061C' || c < 0x20;
+                if (bad)
+                {
+                    if (sb == null) { sb = new StringBuilder(s.Length); sb.Append(s, 0, i); }
+                }
+                else if (sb != null) sb.Append(c);
+            }
+            return sb == null ? s : sb.ToString();
+        }
+
+        static bool IsReservedDeviceName(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return false;
+            string stem = name;
+            int dot = stem.IndexOf('.');
+            if (dot >= 0) stem = stem.Substring(0, dot);
+            stem = stem.Trim().ToUpperInvariant();
+            switch (stem)
+            {
+                case "CON": case "PRN": case "AUX": case "NUL":
+                case "COM1": case "COM2": case "COM3": case "COM4": case "COM5":
+                case "COM6": case "COM7": case "COM8": case "COM9":
+                case "LPT1": case "LPT2": case "LPT3": case "LPT4": case "LPT5":
+                case "LPT6": case "LPT7": case "LPT8": case "LPT9":
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
         public static string SafeName(string name)
         {
-            name = Path.GetFileName(name ?? "");
+            // P3-04(e): 先移除 RLO 等 Unicode 双向欺骗控制符与低位控制符
+            name = StripBidiAndControls(name ?? "");
+            name = Path.GetFileName(name);
             foreach (char c in Path.GetInvalidFileNameChars()) name = name.Replace(c, '_');
-            name = name.Trim().TrimEnd('.');
+            // AG-05: 同时剥离交错的尾随空格和点号（如 "payload.exe. ."），防止绕过后缀校验。
+            name = name.Trim().TrimEnd('.', ' ');
             if (name.Length == 0) name = "file";
             if (name.Length > 180)
             {
                 string ext = Path.GetExtension(name);
                 if (ext.Length > 20) ext = "";
                 name = name.Substring(0, 180 - ext.Length) + ext;
+                // P1-06: 超长截断后必须再次剥离尾随点号和空格，防止截出 "...exe " 绕过高危确认
+                name = name.Trim().TrimEnd('.', ' ');
+                if (name.Length == 0) name = "file";
             }
+            if (IsReservedDeviceName(name)) name = "_" + name;
             return name;
+        }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern IntPtr CreateFileW(string lpFileName, uint dwDesiredAccess, uint dwShareMode,
+            IntPtr lpSecurityAttributes, uint dwCreationDisposition, uint dwFlagsAndAttributes, IntPtr hTemplateFile);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool WriteFile(IntPtr hFile, byte[] lpBuffer, uint nNumberOfBytesToWrite,
+            out uint lpNumberOfBytesWritten, IntPtr lpOverlapped);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool CloseHandle(IntPtr hObject);
+
+        /// <summary>UI-12 / P2-19: 为网络接收落盘的文件写入 NTFS Zone.Identifier (MOTW, ZoneId=3)，并校验写结果。</summary>
+        public static bool ApplyMarkOfTheWeb(string filePath)
+        {
+            if (string.IsNullOrEmpty(filePath)) return false;
+            IntPtr h = IntPtr.Zero;
+            try
+            {
+                const uint GENERIC_WRITE = 0x40000000;
+                const uint CREATE_ALWAYS = 2;
+                const uint FILE_ATTRIBUTE_NORMAL = 0x80;
+                h = CreateFileW(filePath + ":Zone.Identifier", GENERIC_WRITE, 0, IntPtr.Zero,
+                    CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, IntPtr.Zero);
+                if (h == IntPtr.Zero || h == new IntPtr(-1))
+                {
+                    Log.Write("MOTW open failed (err=" + Marshal.GetLastWin32Error() + "): " + Path.GetFileName(filePath));
+                    return false;
+                }
+                byte[] content = Encoding.ASCII.GetBytes("[ZoneTransfer]\r\nZoneId=3\r\n");
+                uint written;
+                bool ok = WriteFile(h, content, (uint)content.Length, out written, IntPtr.Zero)
+                    && written == (uint)content.Length;
+                if (!ok)
+                    Log.Write("MOTW write incomplete (err=" + Marshal.GetLastWin32Error() + "): " + Path.GetFileName(filePath));
+                return ok;
+            }
+            catch (Exception e)
+            {
+                Log.Write("MOTW exception: " + e.Message);
+                return false;
+            }
+            finally
+            {
+                if (h != IntPtr.Zero && h != new IntPtr(-1))
+                {
+                    try { CloseHandle(h); } catch (Exception) { }
+                }
+            }
         }
 
         /// <summary>
@@ -363,24 +459,59 @@ namespace NewLanVncViewer
         public static bool NeedsConfirm(string name, long size)
         {
             if (size > 10L * 1024 * 1024) return true;
-            string e = Path.GetExtension(name ?? "").ToLowerInvariant();
+            // P1-06: 校验前强制剥离尾随空格和点号，防止调用方传入未规范化名称绕过
+            string norm = StripBidiAndControls(name ?? "").Trim().TrimEnd('.', ' ');
+            string e = Path.GetExtension(norm).ToLowerInvariant();
+            // P1-07: 覆盖全部 Windows 常见可执行/脚本/快捷/控制面板/帮助/镜像高危扩展名（与被控端严格同步）
             switch (e)
             {
                 case ".exe":
                 case ".msi":
+                case ".msp":
+                case ".mst":
                 case ".bat":
                 case ".cmd":
                 case ".com":
                 case ".scr":
                 case ".pif":
                 case ".ps1":
+                case ".psm1":
+                case ".psd1":
                 case ".vbs":
+                case ".vbe":
                 case ".js":
                 case ".jse":
+                case ".wsf":
+                case ".wsh":
+                case ".wsc":
                 case ".hta":
                 case ".lnk":
                 case ".jar":
                 case ".reg":
+                case ".msc":
+                case ".cpl":
+                case ".scf":
+                case ".url":
+                case ".chm":
+                case ".application":
+                case ".appref-ms":
+                case ".settingcontent-ms":
+                case ".inf":
+                case ".ins":
+                case ".isp":
+                case ".shs":
+                case ".gadget":
+                case ".msh":
+                case ".msh1":
+                case ".msh2":
+                case ".mshxml":
+                case ".msh1xml":
+                case ".msh2xml":
+                case ".diagcab":
+                case ".iso":
+                case ".img":
+                case ".vhd":
+                case ".vhdx":
                     return true;
                 default:
                     return false;

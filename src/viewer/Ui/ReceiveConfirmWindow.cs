@@ -14,7 +14,7 @@ namespace NewLanVncViewer
     {
         readonly DispatcherTimer timer;
         readonly TextBlock countdown;
-        int seconds = 30;
+        int seconds = 25;
 
         public ReceiveConfirmWindow(string name, string sizeText, string dir)
         {
@@ -44,7 +44,7 @@ namespace NewLanVncViewer
             sp.Children.Add(detail);
 
             countdown = new TextBlock();
-            countdown.Text = "30 秒内未操作将自动拒绝。";
+            countdown.Text = "25 秒内未操作将自动拒绝。";
             countdown.Foreground = Brushes.DimGray;
             sp.Children.Add(countdown);
 

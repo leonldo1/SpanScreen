@@ -147,12 +147,23 @@ namespace NewLanVnc
             WaitForExit(3000);
         }
 
+        ~SafeProcess()
+        {
+            Dispose(false);
+        }
+
         public void Dispose()
         {
-            if (hProcess != IntPtr.Zero)
+            Dispose(true);
+            GC.SuppressFinalize(this);
+        }
+
+        void Dispose(bool disposing)
+        {
+            IntPtr h = System.Threading.Interlocked.Exchange(ref hProcess, IntPtr.Zero);
+            if (h != IntPtr.Zero)
             {
-                try { CloseHandle(hProcess); } catch (Exception) { }
-                hProcess = IntPtr.Zero;
+                try { CloseHandle(h); } catch (Exception) { }
             }
         }
     }

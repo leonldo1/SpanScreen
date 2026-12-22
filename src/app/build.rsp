@@ -1,9 +1,8 @@
 ﻿/nostdlib+
 /target:winexe
 /platform:anycpu
-/langversion:latest
 /optimize+
-/define:TRACE
+/define:TRACE;MERGED_APP
 /codepage:65001
 /win32manifest:app.manifest
 /win32icon:assets\spanscreen.ico
@@ -95,7 +94,7 @@ Entry\TrayIcon.cs
 ..\viewer\DisplayHost\ExtensionTest.cs
 ..\viewer\Chat\ChatProtocol.cs
 ..\viewer\Chat\ChatClient.cs
-..\viewer\Ui\ConnectionWindow.cs
+# UI-13: ConnectionWindow.cs 仅旧独立控制端入口使用，合并版 SpanScreen.exe 不再冗余入编
 ..\viewer\Ui\HostCard.cs
 ..\viewer\Ui\ThumbCache.cs
 ..\viewer\Ui\QuickActionDialog.cs
@@ -107,6 +106,7 @@ Entry\TrayIcon.cs
 ..\viewer\Ui\ViewerWindow.cs
 ..\viewer\Ui\ViewerWindow.Chrome.cs
 ..\viewer\Ui\ChatWindow.cs
+..\viewer\Ui\ReceiveConfirmWindow.cs
 
 # ===== 被控端源文件（NewLanVnc）=====
 # 注意：DisplayRfb\Shims.cs 不再编译——它是为了在缺少控制端源码时给 RfbClient 垫编译依赖的替身，
@@ -117,8 +117,7 @@ Entry\TrayIcon.cs
 ..\agent\Ui\Icons.cs
 ..\agent\Ui\UiKit.cs
 ..\agent\Security\PasswordPolicy.cs
-..\agent\Ui\MainWindow.cs
-..\agent\Ui\PasswordDialogWpf.cs
+# UI-13: MainWindow.cs / PasswordDialogWpf.cs 仅旧独立被控端入口使用，合并版不再冗余入编
 ..\agent\Ui\ChatWindow.cs
 ..\agent\Ui\DisplayReceiverWindow.cs
 ..\agent\DisplayHub.cs
@@ -144,13 +143,14 @@ Entry\TrayIcon.cs
 ..\agent\AssistControl.cs
 ..\agent\DropSource.cs
 ..\agent\DropInterceptor.cs
-..\agent\ServerController.cs
+# UI-13: ServerController.cs 仅旧独立被控端入口使用，合并版不再冗余入编
 ..\agent\EngineExtractor.cs
 ..\agent\Firewall.cs
 ..\agent\TlsTunnel.cs
 ..\agent\ClipboardHub.cs
 ..\agent\ClipHtml.cs
 ..\agent\ChatHub.cs
+..\agent\ReceiveConfirmDialog.cs
 ..\agent\SasChannel.cs
 ..\agent\ServicePaths.cs
 ..\agent\ServiceApi.cs
@@ -160,3 +160,37 @@ Entry\TrayIcon.cs
 ..\agent\AgentLauncher.cs
 ..\agent\LogonChatLauncher.cs
 ..\agent\LogonChatHost.cs
+
+# ===== 多屏协同模块（NewLanVnc.Collab）=====
+..\collab\CollabProtocol.cs
+..\collab\CollabConsent.cs
+..\collab\CollabInput.cs
+..\collab\CollabClipboardSync.cs
+..\collab\CollabStage.cs
+..\collab\CollabVideo.cs
+..\collab\CollabProxyWindow.cs
+..\collab\CollabBarWindow.cs
+..\collab\CollabSession.cs
+..\collab\CollabHub.cs
+..\collab\CollabConnector.cs
+..\collab\CollabSelfTest.cs
+
+# ===== 单进程 AI 应用共享 + 动态 MCP 模块（NewLanVnc.AppShare）=====
+..\appshare\MiniJson.cs
+..\appshare\AppShareProtocol.cs
+..\appshare\AppShareConsent.cs
+..\appshare\AppSharePeerExecutor.cs
+..\appshare\AppShareMcpServer.cs
+..\appshare\AppSharePeerCli.cs
+..\appshare\AppShareHostSession.cs
+..\appshare\AppShareClientSession.cs
+..\appshare\AppShareDialogs.cs
+..\appshare\AppShareSelfTest.cs
+
+# ===== 远程控制双向音频转发模块（NewLanVnc.Audio）=====
+..\audio\AudioProtocol.cs
+..\audio\WasapiNative.cs
+..\audio\AudioHostHub.cs
+..\audio\AudioClient.cs
+..\audio\AudioControlDialog.cs
+..\audio\AudioSelfTest.cs

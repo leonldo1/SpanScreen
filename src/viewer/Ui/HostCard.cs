@@ -50,6 +50,8 @@ namespace NewLanVncViewer
 
         public event Action<HostCard> DoubleClicked;
         public event Action<HostCard> ConnectRequested;
+        public event Action<HostCard> CollabRequested;
+        public event Action<HostCard> AppShareRequested;
         public event Action<HostCard> OptionsRequested;
         public event Action<HostCard> RenameRequested;
         public event Action<HostCard> ClearThumbRequested;
@@ -210,6 +212,14 @@ namespace NewLanVncViewer
             connect.Header = "连接 / 激活";
             connect.Click += delegate { Fire(ConnectRequested); };
             menu.Items.Add(connect);
+            MenuItem collabItem = new MenuItem();
+            collabItem.Header = "多屏协同连接";
+            collabItem.Click += delegate { Fire(CollabRequested); };
+            menu.Items.Add(collabItem);
+            MenuItem appShareItem = new MenuItem();
+            appShareItem.Header = "应用共享（借用 AI）";
+            appShareItem.Click += delegate { Fire(AppShareRequested); };
+            menu.Items.Add(appShareItem);
             MenuItem options = new MenuItem();
             options.Header = "连接选项…";
             options.Click += delegate { Fire(OptionsRequested); };

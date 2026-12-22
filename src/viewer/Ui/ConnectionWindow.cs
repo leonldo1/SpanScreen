@@ -247,6 +247,7 @@ namespace NewLanVncViewer
             lastInviteSeq = seq;
             string address, password, expiry;
             if (!InviteParser.TryParse(text, out address, out password, out expiry)) return;
+            if (InviteParser.IsSelfInvite(address, password, 0, null)) return;
 
 
             inviteOpen = true;

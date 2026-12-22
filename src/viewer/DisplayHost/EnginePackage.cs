@@ -13,7 +13,7 @@ namespace NewLanVncViewer
     /// </summary>
     internal static class EnginePackage
     {
-        public const string Version = "2.8.88-newlanvnc3";
+        public const string Version = "2.8.88-newlanvnc4";
 
         static readonly string[] Files64 =
         {
@@ -99,9 +99,9 @@ namespace NewLanVncViewer
             {
                 switch (name)
                 {
-                    case "tvnserver.exe": return "93022B6CADFF7908197775ABDF9631C9C8B3B5EFBA27772A9F1B0D2C202F1B0D";
-                    case "screenhooks64.dll": return "70CE60044718C25CBF64FA3CE273213B3358D6670876533F1DD56992B95EF859";
-                    case "screenhooks32.dll": return "4B03C66E415681EC182846FA10C7362786462DB193C375170A62E8C3AE52B9D7";
+                    case "tvnserver.exe": return "9F8BD21633976ECF7C0FD004D4307B72C7601A7AB62CE487A5F8F0C2583916B7";
+                    case "screenhooks64.dll": return "6BAB412C9386A780A6F87E25F631B6936012AD1A0C09278DFDAB2265069A5337";
+                    case "screenhooks32.dll": return "E077FBCADB3143CB92BF2329FC03C777EB2DADC5A5B8E18833FFBA7034BFDDDA";
                     case "hookldr.exe": return "F5C3EBB552944C275475E0BA204E65F7AD64C6C1DF61090329BCFB9C5F456A7F";
                     case "sas.dll": return "212CDB17AC4E8FE6DB2D7ECEF95905F92F79F9785D4977ADF6E2173A957D3B20";
                 }
@@ -110,8 +110,8 @@ namespace NewLanVncViewer
             {
                 switch (name)
                 {
-                    case "tvnserver.exe": return "07E2DDCE91F8E35381BDE6450A336C399FA6CCF4F38A8556C5FA3C436864B90B";
-                    case "screenhooks32.dll": return "4B03C66E415681EC182846FA10C7362786462DB193C375170A62E8C3AE52B9D7";
+                    case "tvnserver.exe": return "9CC86BD51DF0E8400C1A25DEC5605CCCD2998D51571B5EFABD3FA28F58B1DEF3";
+                    case "screenhooks32.dll": return "E077FBCADB3143CB92BF2329FC03C777EB2DADC5A5B8E18833FFBA7034BFDDDA";
                     case "sas.dll": return "C2904B2822B3C1B003A72F84D42FFBFDEFD253F322C99B77CF8A950F37C716E6";
                 }
             }

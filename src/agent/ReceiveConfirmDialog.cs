@@ -9,7 +9,7 @@ namespace NewLanVnc
     {
         readonly Timer timer;
         readonly Label countdown;
-        int seconds = 30;
+        int seconds = 25;
 
         public ReceiveConfirmDialog(string name, string sizeText, string dir)
         {
@@ -19,6 +19,7 @@ namespace NewLanVnc
             MaximizeBox = false;
             MinimizeBox = false;
             ShowInTaskbar = true;
+            TopMost = true;
             ClientSize = new Size(440, 200);
             Font = new Font("Microsoft YaHei UI", 9F);
 
@@ -33,7 +34,7 @@ namespace NewLanVnc
             Controls.Add(detail);
 
             countdown = new Label();
-            countdown.Text = "30 秒内未操作将自动拒绝。";
+            countdown.Text = "25 秒内未操作将自动拒绝。";
             countdown.ForeColor = Color.DimGray;
             countdown.SetBounds(16, 112, 408, 20);
             Controls.Add(countdown);

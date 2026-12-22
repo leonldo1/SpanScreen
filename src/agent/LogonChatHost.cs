@@ -1,8 +1,11 @@
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Text;
 using System.Threading;
 using System.Windows.Forms;
@@ -22,10 +25,21 @@ namespace NewLanVnc
             if (string.IsNullOrEmpty(token)) return 0;
 
             int session = System.Diagnostics.Process.GetCurrentProcess().SessionId;
+            // AG-10: 使用仅 SYSTEM/Administrators 可控的 DACL 并校验 createdNew，防止普通用户预抢注命名对象。
+            SecurityIdentifier sysSid = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
+            SecurityIdentifier admSid = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
+
+            MutexSecurity mSec = new MutexSecurity();
+            mSec.SetAccessRuleProtection(true, false);
+            mSec.AddAccessRule(new MutexAccessRule(sysSid, MutexRights.FullControl, AccessControlType.Allow));
+            mSec.AddAccessRule(new MutexAccessRule(admSid, MutexRights.FullControl, AccessControlType.Allow));
+
             bool created;
-            Mutex mutex = new Mutex(false, LogonChatLauncher.MutexName(session), out created);
+            Mutex mutex = new Mutex(false, LogonChatLauncher.MutexName(session), out created, mSec);
             if (!created) { try { mutex.Dispose(); } catch (Exception) { } return 0; }
 
+            EventWaitHandle exitEvent = null;
+            System.Threading.Timer watchdog = null;
             try
             {
                 try
@@ -36,8 +50,33 @@ namespace NewLanVnc
                 catch (Exception) { }
                 Log.Info("logon chat host start session=" + session);
 
-                EventWaitHandle exitEvent = new EventWaitHandle(false, EventResetMode.AutoReset,
-                    LogonChatLauncher.ExitEventName(session));
+                EventWaitHandleSecurity eSec = new EventWaitHandleSecurity();
+                eSec.SetAccessRuleProtection(true, false);
+                eSec.AddAccessRule(new EventWaitHandleAccessRule(sysSid, EventWaitHandleRights.FullControl, AccessControlType.Allow));
+                eSec.AddAccessRule(new EventWaitHandleAccessRule(admSid, EventWaitHandleRights.FullControl, AccessControlType.Allow));
+                bool exitCreated;
+                exitEvent = new EventWaitHandle(false, EventResetMode.AutoReset,
+                    LogonChatLauncher.ExitEventName(session), out exitCreated, eSec);
+                if (!exitCreated)
+                {
+                    // 校验已有事件归属者必须为 SYSTEM/Administrators，避免被非特权进程预抢注。
+                    bool trustedOwner = false;
+                    try
+                    {
+                        IdentityReference owner = exitEvent.GetAccessControl().GetOwner(typeof(SecurityIdentifier));
+                        SecurityIdentifier ownerSid = owner as SecurityIdentifier;
+                        if (ownerSid != null && (ownerSid.Equals(sysSid) || ownerSid.Equals(admSid)))
+                            trustedOwner = true;
+                    }
+                    catch (Exception) { }
+                    if (!trustedOwner)
+                    {
+                        Log.Info("logon chat host: exit event squatted by untrusted owner, abort");
+                        return 1;
+                    }
+                    try { exitEvent.SetAccessControl(eSec); } catch (Exception) { }
+                    try { exitEvent.Reset(); } catch (Exception) { }
+                }
 
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
@@ -49,7 +88,7 @@ namespace NewLanVnc
                 server.Start();
 
                 // 服务端启动助手后若一直连不上（策略/端口/认证失败），15 秒后自动收起，避免安全桌面残留窗口。
-                System.Threading.Timer watchdog = new System.Threading.Timer(delegate(object state)
+                watchdog = new System.Threading.Timer(delegate(object state)
                 {
                     if (form == null || form.IsConnected) return;
                     try { form.BeginInvoke((Action)form.Close); } catch (Exception) { }
@@ -65,9 +104,9 @@ namespace NewLanVnc
 
                 try { Microsoft.Win32.SystemEvents.SessionSwitch += server.OnSessionSwitch; } catch (Exception) { }
                 Application.Run(form);
+                GC.KeepAlive(watchdog);
                 try { Microsoft.Win32.SystemEvents.SessionSwitch -= server.OnSessionSwitch; } catch (Exception) { }
                 server.Stop();
-                try { exitEvent.Dispose(); } catch (Exception) { }
                 Log.Info("logon chat host exit");
                 return 0;
             }
@@ -78,6 +117,8 @@ namespace NewLanVnc
             }
             finally
             {
+                try { if (watchdog != null) watchdog.Dispose(); } catch (Exception) { }
+                try { if (exitEvent != null) exitEvent.Dispose(); } catch (Exception) { }
                 try { mutex.ReleaseMutex(); } catch (Exception) { }
                 try { mutex.Dispose(); } catch (Exception) { }
             }
@@ -138,6 +179,7 @@ namespace NewLanVnc
             try
             {
                 listener = new TcpListener(IPAddress.Loopback, LogonChatLauncher.PortForSession(session));
+                listener.ExclusiveAddressUse = true;
                 listener.Start();
                 Log.Info("logon chat listening 127.0.0.1:" + LogonChatLauncher.PortForSession(session));
             }
@@ -248,6 +290,7 @@ namespace NewLanVnc
         readonly LogonChatServer server;
         readonly Stream stream;
         readonly object writeLk = new object();
+        readonly HashSet<int> rejectedFileIds = new HashSet<int>();
         volatile bool running = true;
 
         public LogonChatSession(LogonChatServer server, Stream stream)
@@ -300,15 +343,21 @@ namespace NewLanVnc
                     running = false;
                     break;
                 case ChatProtocol.TypeFileBegin:
+                    {
+                        // VN-02: 仅对每个文件 ID 的 TypeFileBegin 回发一次拒绝错误，不再对每个分片刷屏回错。
+                        int id = p != null && p.Length >= 4 ? ChatFrames.GetU32(p, 0) : 0;
+                        if (rejectedFileIds.Count > 512) rejectedFileIds.Clear();
+                        if (rejectedFileIds.Add(id))
+                        {
+                            SendFrame(ChatProtocol.TypeFileError,
+                                ChatFrames.BuildError(id, "登录屏聊天暂不支持文件传输，请登录后使用"));
+                        }
+                        break;
+                    }
                 case ChatProtocol.TypeFileChunk:
                 case ChatProtocol.TypeFileEnd:
                 case ChatProtocol.TypeFileRelPath:
-                    {
-                        int id = p != null && p.Length >= 4 ? ChatFrames.GetU32(p, 0) : 0;
-                        SendFrame(ChatProtocol.TypeFileError,
-                            ChatFrames.BuildError(id, "登录屏聊天暂不支持文件传输，请登录后使用"));
-                        break;
-                    }
+                    break;
                 default:
                     break;
             }
@@ -342,6 +391,8 @@ namespace NewLanVnc
         readonly Label status;
         readonly Label hint;
         bool connected;
+        int connGen;
+        System.Windows.Forms.Timer closeTimer;
 
         public bool IsConnected { get { return connected; } }
 
@@ -424,6 +475,12 @@ namespace NewLanVnc
         public void SetConnected()
         {
             connected = true;
+            connGen++;
+            if (closeTimer != null)
+            {
+                try { closeTimer.Stop(); closeTimer.Dispose(); } catch (Exception) { }
+                closeTimer = null;
+            }
             status.Text = "已连接控制端，可以开始文字聊天。";
             status.ForeColor = Color.FromArgb(46, 160, 67);
             input.Enabled = true;
@@ -443,13 +500,28 @@ namespace NewLanVnc
         public void SetDisconnected()
         {
             connected = false;
+            int gen = connGen;
             status.Text = "聊天已断开，窗口将关闭。";
             status.ForeColor = Color.Gray;
             input.Enabled = false;
             send.Enabled = false;
+            if (closeTimer != null)
+            {
+                try { closeTimer.Stop(); closeTimer.Dispose(); } catch (Exception) { }
+                closeTimer = null;
+            }
+            // AG-10: 用 connGen 校验防止 800ms 延迟关窗定时器误杀闪断重连的新会话。
             System.Windows.Forms.Timer t = new System.Windows.Forms.Timer();
+            closeTimer = t;
             t.Interval = 800;
-            t.Tick += delegate { t.Stop(); t.Dispose(); try { Close(); } catch (Exception) { } };
+            t.Tick += delegate
+            {
+                t.Stop();
+                t.Dispose();
+                if (closeTimer == t) closeTimer = null;
+                if (connGen != gen || connected) return;
+                try { Close(); } catch (Exception) { }
+            };
             t.Start();
         }
 

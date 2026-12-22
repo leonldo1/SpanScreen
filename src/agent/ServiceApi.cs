@@ -172,6 +172,25 @@ namespace NewLanVnc
             finally { CloseServiceHandle(scm); }
         }
 
+        /// <summary>AG-08: 原地更新服务二进制路径与显示名并清空旧依赖，避免 Delete+Create 撞 1072 错误。</summary>
+        public static bool UpdateBinPath(string name, string display, string binPath)
+        {
+            IntPtr scm = OpenSCManagerW(null, null, SC_MANAGER_ALL_ACCESS);
+            if (scm == IntPtr.Zero) return false;
+            try
+            {
+                IntPtr svc = OpenServiceW(scm, name, SERVICE_CHANGE_CONFIG);
+                if (svc == IntPtr.Zero) return false;
+                try
+                {
+                    return ChangeServiceConfigW(svc, SERVICE_WIN32_OWN_PROCESS, SERVICE_NO_CHANGE,
+                        SERVICE_ERROR_NORMAL, binPath, null, IntPtr.Zero, "", null, null, display);
+                }
+                finally { CloseServiceHandle(svc); }
+            }
+            finally { CloseServiceHandle(scm); }
+        }
+
         /// <summary>
         /// 配置 SCM 失败恢复动作：非正常退出后 5s / 30s / 60s 各重启一次，24 小时重置计数。
         /// 只对"失败退出"生效——「停止协助」走的是正常停止（退出码 0），不会触发，避免幽灵重启。

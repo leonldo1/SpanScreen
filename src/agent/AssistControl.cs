@@ -23,17 +23,40 @@ namespace NewLanVnc
 
         static TcpListener listener;
         static volatile bool running;
+        static int activeClients;
+        const int MaxConcurrentClients = 8;
+        const int MaxCmdBytes = 256;
+        const int MaxRespBytes = 1024;
 
         /// <summary>
-        /// handler(cmd) 返回响应行。cmd 为 "STATUS" 或 "STOP"。
+        /// handler(cmd) 返回响应文本。cmd 为 "STATUS"、"STOP" 或 "EXTEND"。
+        /// AG-01: 同步绑定回环端口并启用 ExclusiveAddressUse，绑定失败返回 false 以便中止服务启动。
         /// </summary>
-        public static void Start(Func<string, string> handler)
+        public static bool Start(Func<string, string> handler)
         {
-            if (running) return;
-            running = true;
+            if (running) return true;
+            TcpListener l = null;
+            try
+            {
+                l = new TcpListener(IPAddress.Loopback, Port);
+                l.ExclusiveAddressUse = true;
+                l.Start();
+                listener = l;
+                running = true;
+                Log.Info("assist control listening on 127.0.0.1:" + Port);
+            }
+            catch (Exception e)
+            {
+                Log.Info("assist control listen failed: " + e.Message);
+                try { if (l != null) l.Stop(); } catch (Exception) { }
+                listener = null;
+                running = false;
+                return false;
+            }
             Thread t = new Thread(delegate() { Loop(handler); });
             t.IsBackground = true;
             t.Start();
+            return true;
         }
 
         public static void Stop()
@@ -45,54 +68,95 @@ namespace NewLanVnc
 
         static void Loop(Func<string, string> handler)
         {
-            try
-            {
-                listener = new TcpListener(IPAddress.Loopback, Port);
-                listener.Start();
-                Log.Info("assist control listening on 127.0.0.1:" + Port);
-            }
-            catch (Exception e)
-            {
-                Log.Info("assist control listen failed: " + e.Message);
-                running = false;
-                return;
-            }
-
             while (running)
             {
                 TcpClient c = null;
                 try
                 {
-                    c = listener.AcceptTcpClient();
-                    c.ReceiveTimeout = 5000;
-                    using (c)
-                    using (NetworkStream s = c.GetStream())
-                    using (StreamReader r = new StreamReader(s, Encoding.UTF8))
-                    using (StreamWriter w = new StreamWriter(s, new UTF8Encoding(false)) { AutoFlush = true })
-                    {
-                        string line = r.ReadLine();
-                        if (string.IsNullOrEmpty(line)) continue;
-                        int sp = line.IndexOf(' ');
-                        if (sp <= 0) { w.WriteLine("err no-token"); continue; }
-
-                        string token = line.Substring(0, sp).Trim();
-                        string cmd = line.Substring(sp + 1).Trim().ToUpperInvariant();
-                        string expected = RegStore.ReadAgentToken();
-                        if (string.IsNullOrEmpty(expected) || !string.Equals(token, expected, StringComparison.Ordinal))
-                        {
-                            Log.Info("assist control rejected: bad token");
-                            w.WriteLine("err auth");
-                            continue;
-                        }
-                        w.WriteLine(handler(cmd) ?? "err");
-                    }
+                    TcpListener l = listener;
+                    if (l == null) return;
+                    c = l.AcceptTcpClient();
                 }
                 catch (Exception)
                 {
                     if (!running) return;
                     Thread.Sleep(200);
+                    continue;
+                }
+
+                // AG-07: 异步有界并发处理，避免单慢速连接卡死控制通道导致 AgentHost 误退出。
+                if (Interlocked.Increment(ref activeClients) > MaxConcurrentClients)
+                {
+                    Interlocked.Decrement(ref activeClients);
+                    try { c.Close(); } catch (Exception) { }
+                    continue;
+                }
+                TcpClient accepted = c;
+                ThreadPool.QueueUserWorkItem(delegate
+                {
+                    try { HandleClient(accepted, handler); }
+                    finally { Interlocked.Decrement(ref activeClients); }
+                });
+            }
+        }
+
+        static void HandleClient(TcpClient c, Func<string, string> handler)
+        {
+            try
+            {
+                using (c)
+                {
+                    c.NoDelay = true;
+                    c.ReceiveTimeout = 2000;
+                    c.SendTimeout = 2000;
+                    using (NetworkStream s = c.GetStream())
+                    {
+                        // AG-01: 复用 AgentAuth 双向 HMAC（服务端先向客户端证明身份，令牌永不明文传输）。
+                        byte[] clientNonce = new byte[AgentAuth.NonceSize];
+                        AgentAuth.ReadExact(s, clientNonce, clientNonce.Length);
+                        string expected = RegStore.ReadAgentToken();
+                        if (string.IsNullOrEmpty(expected)) return;
+
+                        byte[] serverNonce = AgentAuth.NewNonce();
+                        byte[] serverProof = AgentAuth.Proof(expected, "ctrl-server", serverNonce, clientNonce);
+                        s.Write(serverNonce, 0, serverNonce.Length);
+                        s.Write(serverProof, 0, serverProof.Length);
+                        s.Flush();
+
+                        byte[] clientProof = new byte[AgentAuth.ProofSize];
+                        AgentAuth.ReadExact(s, clientProof, clientProof.Length);
+                        if (!AgentAuth.Equal(clientProof, AgentAuth.Proof(expected, "ctrl-client", serverNonce, clientNonce)))
+                        {
+                            Log.Info("assist control rejected: bad hmac proof");
+                            return;
+                        }
+
+                        // AG-07: 定长帧读命令（最大 256 字节），彻底杜绝无换行流 OOM。
+                        byte[] lenBuf = new byte[2];
+                        AgentAuth.ReadExact(s, lenBuf, 2);
+                        int cmdLen = (lenBuf[0] << 8) | lenBuf[1];
+                        if (cmdLen <= 0 || cmdLen > MaxCmdBytes) return;
+                        byte[] cmdBytes = new byte[cmdLen];
+                        AgentAuth.ReadExact(s, cmdBytes, cmdLen);
+                        string cmd = Encoding.UTF8.GetString(cmdBytes).Trim().ToUpperInvariant();
+                        if (string.IsNullOrEmpty(cmd)) return;
+
+                        string resp = handler != null ? (handler(cmd) ?? "err") : "err";
+                        byte[] respBytes = Encoding.UTF8.GetBytes(resp);
+                        if (respBytes.Length > MaxRespBytes)
+                        {
+                            byte[] cut = new byte[MaxRespBytes];
+                            Buffer.BlockCopy(respBytes, 0, cut, 0, MaxRespBytes);
+                            respBytes = cut;
+                        }
+                        byte[] rlen = new byte[] { (byte)(respBytes.Length >> 8), (byte)respBytes.Length };
+                        s.Write(rlen, 0, 2);
+                        if (respBytes.Length > 0) s.Write(respBytes, 0, respBytes.Length);
+                        s.Flush();
+                    }
                 }
             }
+            catch (Exception) { }
         }
     }
 }

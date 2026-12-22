@@ -117,8 +117,16 @@ namespace NewLanVncViewer
                 {
                     int cw = icon.Width, ch = icon.Height;
                     if (cw <= 0 || ch <= 0) return false;
-                    int dw = Math.Max(1, (int)Math.Round(cw * scale));
-                    int dh = Math.Max(1, (int)Math.Round(ch * scale));
+                    // DN-11: 高分屏宿主机 GetCursorInfo 返回的光标本身已按宿主 DPI 放大（如 64x64），
+                    // 若再直接乘以 peer scale 会二次放大超过 256px 阈值导致光标隐身；
+                    // 先归一化到 32px 基准（保真非标准尺寸比例）再安全夹紧到 256px 以内。
+                    double effScale = scale;
+                    if (cw > 40 && effScale > 1.0)
+                        effScale = Math.Max(1.0, (32.0 * scale) / cw);
+                    int dw = Math.Max(1, Math.Min(256, (int)Math.Round(cw * effScale)));
+                    int dh = Math.Max(1, Math.Min(256, (int)Math.Round(ch * effScale)));
+                    double actualScaleX = (double)dw / cw;
+                    double actualScaleY = (double)dh / ch;
                     using (Bitmap bmp = new Bitmap(dw, dh, PixelFormat.Format32bppArgb))
                     {
                         using (Graphics g = Graphics.FromImage(bmp))
@@ -167,8 +175,8 @@ namespace NewLanVncViewer
                             shape = px;
                             shapeW = dw;
                             shapeH = dh;
-                            shapeHx = hasInfo ? (int)Math.Round(ii.xHotspot * scale) : 0;
-                            shapeHy = hasInfo ? (int)Math.Round(ii.yHotspot * scale) : 0;
+                            shapeHx = hasInfo ? Math.Max(0, Math.Min(dw - 1, (int)Math.Round(ii.xHotspot * actualScaleX))) : 0;
+                            shapeHy = hasInfo ? Math.Max(0, Math.Min(dh - 1, (int)Math.Round(ii.yHotspot * actualScaleY))) : 0;
                             return true;
                         }
                         finally { bmp.UnlockBits(bd); }

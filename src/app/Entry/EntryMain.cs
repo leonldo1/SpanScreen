@@ -66,6 +66,25 @@ namespace NewLanVnc.Entry
                 case "--h264selftest":
                     code = NewLanVnc.H264SelfTest.Run();
                     return true;
+                case "--collab-selftest":
+                    code = NewLanVnc.Collab.CollabSelfTest.Run(args.Length > 1 ? args[1] : null);
+                    return true;
+                case "--appshare-selftest":
+                    code = NewLanVnc.AppShare.AppShareSelfTest.Run(args.Length > 1 ? args[1] : null);
+                    return true;
+                case "--audio-selftest":
+                    code = NewLanVnc.Audio.AudioSelfTest.Run(args.Length > 1 ? args[1] : null);
+                    return true;
+                case "--mcp":
+                    {
+                        int mcpPort = NewLanVnc.AppShare.AppShareProtocol.DefaultMcpPort;
+                        if (args.Length > 1) int.TryParse(args[1], out mcpPort);
+                        code = NewLanVnc.AppShare.AppShareMcpStdioBridge.Run(mcpPort);
+                        return true;
+                    }
+                case "--peer":
+                    code = NewLanVnc.AppShare.AppSharePeerCli.Run(args);
+                    return true;
                 case "--assistcheck":
                     // 有效期文案自检：不限期 / 正常 / 已过期（不需要管理员）。
                     {
@@ -348,6 +367,8 @@ namespace NewLanVnc.Entry
 
             // 旧版控制端的数据（主机列表/证书指纹/缩略图/偏好）搬一次，只在首次启动时做。
             Migration.RunOnce();
+            // DN-10: 若上次扩展屏进程异常崩溃未还原 HKCU\Software\NewLanVNC\Engine，启动时自动恢复备份。
+            NewLanVncViewer.HostEngine.RecoverCrashedBackupIfNeeded();
             // 只当控制端用时被控端助手不会启动：临时副本也要由工作台自己回收（F11）。
             CleanOldTemp();
 
@@ -399,6 +420,12 @@ namespace NewLanVnc.Entry
                 WorkbenchWindow workbench = new WorkbenchWindow();
                 try { TrayIcon.Attach(workbench); }
                 catch (Exception te) { NewLanVnc.Log.Info("tray attach failed: " + te); }
+                // 启动时静默清扫可能由重启/强杀残留的无主 MttVDD 幽灵副屏（受 VddLease 排他锁保护，不误伤活跃会话）
+                ThreadPool.QueueUserWorkItem(delegate
+                {
+                    try { Thread.Sleep(1000); NewLanVncViewer.VddController.CleanupOrphanedDisplay(); }
+                    catch (Exception) { }
+                });
                 NewLanVnc.Log.Info("workbench showing");
                 app.Run(workbench);
                 NewLanVnc.Log.Info("workbench exited normally");
@@ -451,13 +478,26 @@ namespace NewLanVnc.Entry
             NewLanVnc.NativeMethods.SetForegroundWindow(hwnd);
         }
 
+        static bool IsOwnProcessWindow(IntPtr h, string selfPath)
+        {
+            if (h == IntPtr.Zero) return false;
+            if (string.IsNullOrEmpty(selfPath)) return true;
+            uint pid;
+            NewLanVnc.NativeMethods.GetWindowThreadProcessId(h, out pid);
+            if (pid == 0) return false;
+            string path = NewLanVnc.NetInfo.ProcessImagePath((int)pid);
+            // UI-14: 必须精确核对进程路径；读不到路径或路径不匹配一律拒绝，避免同名文件夹/文档窗截胡唤起。
+            return !string.IsNullOrEmpty(path) &&
+                string.Equals(path, selfPath, StringComparison.OrdinalIgnoreCase);
+        }
+
         /// <summary>按标题前缀找窗口，并用进程路径校验避免误激活同前缀的其它程序。</summary>
         internal static IntPtr FindWindowByTitlePrefix(string title)
         {
-            IntPtr exact = NewLanVnc.NativeMethods.FindWindowW(null, title);
-            if (exact != IntPtr.Zero) return exact;
             string self = "";
             try { self = typeof(EntryMain).Assembly.Location; } catch (Exception) { }
+            IntPtr exact = NewLanVnc.NativeMethods.FindWindowW(null, title);
+            if (exact != IntPtr.Zero && IsOwnProcessWindow(exact, self)) return exact;
             IntPtr found = IntPtr.Zero;
             NewLanVnc.NativeMethods.EnumWindowsProc cb = delegate(IntPtr h, IntPtr p)
             {
@@ -466,15 +506,7 @@ namespace NewLanVnc.Entry
                 StringBuilder sb = new StringBuilder(n + 1);
                 NewLanVnc.NativeMethods.GetWindowTextW(h, sb, sb.Capacity);
                 if (!sb.ToString().StartsWith(title, StringComparison.Ordinal)) return true;
-                if (!string.IsNullOrEmpty(self))
-                {
-                    uint pid;
-                    NewLanVnc.NativeMethods.GetWindowThreadProcessId(h, out pid);
-                    string path = NewLanVnc.NetInfo.ProcessImagePath((int)pid);
-                    if (!string.IsNullOrEmpty(path) &&
-                        !string.Equals(path, self, StringComparison.OrdinalIgnoreCase))
-                        return true;
-                }
+                if (!IsOwnProcessWindow(h, self)) return true;
                 found = h;
                 return false;
             };

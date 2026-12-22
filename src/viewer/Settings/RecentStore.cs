@@ -6,6 +6,8 @@ namespace NewLanVncViewer
 {
     internal static class RecentStore
     {
+        static readonly object Lk = new object();
+
         static string PathFile
         {
             get
@@ -17,6 +19,11 @@ namespace NewLanVncViewer
         }
 
         public static List<string> Load()
+        {
+            lock (Lk) { return LoadCore(); }
+        }
+
+        static List<string> LoadCore()
         {
             List<string> list = new List<string>();
             try
@@ -34,15 +41,28 @@ namespace NewLanVncViewer
 
         public static void Add(string address)
         {
-            try
+            if (string.IsNullOrEmpty(address)) return;
+            string clean = address.Replace("\r", "").Replace("\n", "").Trim();
+            if (clean.Length == 0) return;
+            lock (Lk)
             {
-                List<string> list = Load();
-                list.RemoveAll(delegate(string x) { return string.Equals(x, address, StringComparison.OrdinalIgnoreCase); });
-                list.Insert(0, address);
-                if (list.Count > 10) list.RemoveRange(10, list.Count - 10);
-                File.WriteAllLines(PathFile, list.ToArray());
+                string path = PathFile;
+                string tmp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                try
+                {
+                    List<string> list = LoadCore();
+                    list.RemoveAll(delegate(string x) { return string.Equals(x, clean, StringComparison.OrdinalIgnoreCase); });
+                    list.Insert(0, clean);
+                    if (list.Count > 10) list.RemoveRange(10, list.Count - 10);
+                    File.WriteAllLines(tmp, list.ToArray());
+                    if (File.Exists(path)) File.Replace(tmp, path, null);
+                    else File.Move(tmp, path);
+                }
+                catch (Exception)
+                {
+                    try { if (File.Exists(tmp)) File.Delete(tmp); } catch (Exception) { }
+                }
             }
-            catch (Exception) { }
         }
     }
 }

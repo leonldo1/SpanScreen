@@ -21,8 +21,81 @@ namespace NewLanVnc
         readonly object lk = new object();
         Stream currentStream;
         TcpClient currentReceiver;
+        TcpClient currentCandidate;
         TcpListener currentListener;
         DisplayReceiverHost currentHost;
+
+        static int h264ProbeState; // 0=未探测 1=支持 -1=不支持
+
+        /// <summary>
+        /// DN-05: 宣告 video=2 前预检 x64 架构与 Media Foundation H.264 解码器可用性，
+        /// 在 x86 / ARM64 / Windows N 上自动降级为纯托管 JPEG（video=1），绝不盲报导致断连。
+        /// </summary>
+        static bool CanDecodeH264()
+        {
+            int cur = Interlocked.CompareExchange(ref h264ProbeState, 0, 0);
+            if (cur < 0) return false;
+            if (cur > 0) return !NewLanVncViewer.NativeMediaLock.IsDecoderBusy;
+            bool ok = false;
+            try
+            {
+                string arch = Environment.GetEnvironmentVariable("PROCESSOR_ARCHITECTURE") ?? "";
+                if (IntPtr.Size == 8 && !arch.Equals("ARM64", StringComparison.OrdinalIgnoreCase))
+                {
+                    string busy;
+                    using (NewLanVncViewer.NativeMediaLock.Slot slot =
+                        NewLanVncViewer.NativeMediaLock.TryAcquireDecoder("H264预检", out busy))
+                    {
+                        if (slot != null)
+                        {
+                            lock (NewLanVncViewer.NativeMediaLock.DecoderCallLock)
+                            {
+                                if (NativeDecoder.Ensure())
+                                {
+                                    int rc = DisplayVideoDecoder.Start(640, 480);
+                                    if (rc == 0)
+                                    {
+                                        ok = true;
+                                        DisplayVideoDecoder.Stop();
+                                    }
+                                }
+                            }
+                        }
+                        else
+                        {
+                            // 解码器当前正被占用时，说明组件本身可用但忙碌；降级 JPEG 或保持不缓存失败。
+                            return false;
+                        }
+                    }
+                }
+            }
+            catch (Exception) { ok = false; }
+            Interlocked.Exchange(ref h264ProbeState, ok ? 1 : -1);
+            Log.Info("display h264 preflight=" + ok);
+            return ok;
+        }
+
+        static int ReadLivePrimaryDpiPct()
+        {
+            // DN-12: 避免登录期静态 GetDpiForSystem()，切到 PerMonitorV2 实时读主屏有效 DPI
+            IntPtr old = IntPtr.Zero;
+            try { old = SetThreadDpiAwarenessContext(new IntPtr(-4)); } catch (Exception) { }
+            try
+            {
+                POINT pt; pt.X = 0; pt.Y = 0;
+                IntPtr mon = MonitorFromPoint(pt, 1);
+                uint dx, dy;
+                if (mon != IntPtr.Zero && GetDpiForMonitor(mon, 0, out dx, out dy) == 0 && dx >= 96)
+                    return (int)Math.Round(dx * 100.0 / 96.0);
+            }
+            catch (Exception) { }
+            finally
+            {
+                if (old != IntPtr.Zero) { try { SetThreadDpiAwarenessContext(old); } catch (Exception) { } }
+            }
+            try { return (int)Math.Round(GetDpiForSystem() * 100.0 / 96.0); }
+            catch (Exception) { return 100; }
+        }
 
         public bool Busy
         {
@@ -60,12 +133,12 @@ namespace NewLanVnc
                     return;
                 }
                 Rectangle bounds = Screen.PrimaryScreen.Bounds;
-                int dpiPct = 100;
-                try { dpiPct = (int)Math.Round(GetDpiForSystem() * 100.0 / 96.0); }
-                catch (Exception) { }
+                int dpiPct = ReadLivePrimaryDpiPct();
+                string videoCap = "";
+                if (videoHello) videoCap = CanDecodeH264() ? " video=2" : " video=1";
                 WriteLine(ssl, string.Format(
                     "INFO allow=1 w={0} h={1} dpi={2}{3} cursor=1 stillchunk=1",
-                    bounds.Width, bounds.Height, dpiPct, videoHello ? " video=2" : ""));
+                    bounds.Width, bounds.Height, dpiPct, videoCap));
                 // A 端可能要先安装驱动/排屏，可能超过 15 秒；查询后不能再用短读超时。
                 ssl.ReadTimeout = Timeout.Infinite;
 
@@ -119,11 +192,19 @@ namespace NewLanVnc
 
                 listener = new TcpListener(IPAddress.Loopback, 0);
                 listener.ExclusiveAddressUse = true;
-                listener.Start(1);
+                listener.Start(4);
+                // DN-13: 登记 currentListener，停服时可立即打断 BeginAcceptTcpClient 不卡等 20s
+                lock (lk) currentListener = listener;
                 int localPort = ((IPEndPoint)listener.LocalEndpoint).Port;
+                // P2-38: 无论视频模式还是非视频 RFB 回退，均生成每会话一次性 32 字节加密令牌，
+                // 防止同机低权进程抢先连接本地回环中继阻断或劫持扩展屏。
+                byte[] localToken = new byte[32];
+                using (System.Security.Cryptography.RNGCryptoServiceProvider rng =
+                    new System.Security.Cryptography.RNGCryptoServiceProvider())
+                    rng.GetBytes(localToken);
                 host = video
-                    ? DisplayReceiverHost.StartVideo(localPort, w, h, codec, videoAck)
-                    : DisplayReceiverHost.Start("127.0.0.1", localPort, pw, x, y, w, h);
+                    ? DisplayReceiverHost.StartVideo(localPort, w, h, codec, videoAck, localToken)
+                    : DisplayReceiverHost.Start("127.0.0.1", localPort, pw, x, y, w, h, localToken);
                 lock (lk) currentHost = host;
 
                 WriteLine(ssl, video && videoAck ? "READY ack=1" : "READY");
@@ -151,13 +232,60 @@ namespace NewLanVnc
                 watch.IsBackground = true;
                 watch.Start();
 
-                IAsyncResult ar = listener.BeginAcceptTcpClient(null, null);
-                if (!ar.AsyncWaitHandle.WaitOne(20000))
+                Stopwatch acceptSw = Stopwatch.StartNew();
+                while (receiver == null)
                 {
-                    WriteLine(ssl, "ERROR receiver_timeout");
-                    return;
+                    int remainMs = 20000 - (int)acceptSw.ElapsedMilliseconds;
+                    if (remainMs <= 0)
+                    {
+                        WriteLine(ssl, "ERROR receiver_timeout");
+                        return;
+                    }
+                    IAsyncResult ar = listener.BeginAcceptTcpClient(null, null);
+                    if (!ar.AsyncWaitHandle.WaitOne(remainMs))
+                    {
+                        WriteLine(ssl, "ERROR receiver_timeout");
+                        return;
+                    }
+                    TcpClient cand = listener.EndAcceptTcpClient(ar);
+                    lock (lk) currentCandidate = cand;
+                    bool tokenOk = false;
+                    try
+                    {
+                        // N06-1: 给整个 32 字节令牌读取施加 2 秒绝对总截止时间，防慢滴连接无限占死 accept 循环
+                        Stopwatch tokSw = Stopwatch.StartNew();
+                        NetworkStream cns = cand.GetStream();
+                        byte[] got = new byte[localToken.Length];
+                        int off = 0;
+                        while (off < got.Length)
+                        {
+                            int leftMs = 2000 - (int)tokSw.ElapsedMilliseconds;
+                            if (leftMs <= 0) break;
+                            cand.ReceiveTimeout = leftMs;
+                            int n = cns.Read(got, off, got.Length - off);
+                            if (n <= 0) break;
+                            off += n;
+                        }
+                        if (off == got.Length)
+                        {
+                            int diff = 0;
+                            for (int bi = 0; bi < got.Length; bi++) diff |= (got[bi] ^ localToken[bi]);
+                            tokenOk = (diff == 0);
+                        }
+                    }
+                    catch (Exception) { tokenOk = false; }
+                    finally
+                    {
+                        lock (lk) { if (currentCandidate == cand) currentCandidate = null; }
+                    }
+                    if (!tokenOk)
+                    {
+                        Log.Audit("display_local_hijack_blocked", "port", localPort);
+                        try { cand.Close(); } catch (Exception) { }
+                        continue;
+                    }
+                    receiver = cand;
                 }
-                receiver = listener.EndAcceptTcpClient(ar);
                 receiver.NoDelay = true;
                 receiver.ReceiveTimeout = Timeout.Infinite;
                 receiver.SendTimeout = Timeout.Infinite;
@@ -197,45 +325,53 @@ namespace NewLanVnc
         {
             Stream stream;
             TcpClient receiver;
+            TcpClient candidate;
             TcpListener listener;
             DisplayReceiverHost host;
             lock (lk)
             {
                 stream = currentStream;
                 receiver = currentReceiver;
+                candidate = currentCandidate;
                 listener = currentListener;
                 host = currentHost;
             }
             try { if (stream != null) stream.Close(); } catch (Exception) { }
             try { if (receiver != null) receiver.Close(); } catch (Exception) { }
+            try { if (candidate != null) candidate.Close(); } catch (Exception) { }
             try { if (listener != null) listener.Stop(); } catch (Exception) { }
             if (host != null) host.Stop();
         }
 
-        /// <summary>视频模式下行：TLS 帧包原样灌给本机接收窗的 TCP；ack=1 时把接收窗的 1 字节 ACK 回传。</summary>
+        /// <summary>视频模式下行：TLS 帧包原样灌给本机接收窗的 TCP；无论是否开启 ack，接收窗按 Esc 关流时立即关 ssl 释放 DisplayHub.Busy（DN-07）。</summary>
         static void PumpVideo(Stream ssl, Stream video, bool ack)
         {
-            if (ack)
+            Thread watchPeer = new Thread(delegate()
             {
-                Thread ackThread = new Thread(delegate()
+                byte[] b = new byte[32];
+                try
                 {
-                    byte[] b = new byte[32];
-                    try
+                    while (true)
                     {
-                        while (true)
+                        int n = video.Read(b, 0, b.Length);
+                        if (n <= 0) break;
+                        if (ack)
                         {
-                            int n = video.Read(b, 0, b.Length);
-                            if (n <= 0) break;
                             ssl.Write(b, 0, n);
                             ssl.Flush();
                         }
                     }
-                    catch (Exception) { }
-                });
-                ackThread.IsBackground = true;
-                ackThread.Start();
-                Log.Info("display ack pump on");
-            }
+                }
+                catch (Exception) { }
+                finally
+                {
+                    // DN-07: B 端按 Esc 关闭接收窗导致 video EOF 时，立即关闭外层 ssl 唤醒主线程，防永久占死 Busy
+                    try { ssl.Close(); } catch (Exception) { }
+                }
+            });
+            watchPeer.IsBackground = true;
+            watchPeer.Start();
+            if (ack) Log.Info("display ack pump on");
 
             byte[] buf = new byte[64 * 1024];
             while (true)
@@ -303,7 +439,19 @@ namespace NewLanVnc
             s.Flush();
         }
 
+        [StructLayout(LayoutKind.Sequential)]
+        struct POINT { public int X, Y; }
+
         [DllImport("user32.dll")]
         static extern uint GetDpiForSystem();
+
+        [DllImport("user32.dll")]
+        static extern IntPtr MonitorFromPoint(POINT pt, uint flags);
+
+        [DllImport("shcore.dll")]
+        static extern int GetDpiForMonitor(IntPtr hmonitor, int dpiType, out uint dpiX, out uint dpiY);
+
+        [DllImport("user32.dll")]
+        static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
     }
 }

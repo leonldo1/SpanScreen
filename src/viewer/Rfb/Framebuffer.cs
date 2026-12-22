@@ -38,8 +38,16 @@ namespace NewLanVncViewer
                 cellsY = (h + CellSize - 1) / CellSize;
                 dirtyCells = new byte[cellsX * cellsY];
                 pendingCells = new byte[cellsX * cellsY];
-                for (int i = 0; i < dirtyCells.Length; i++) dirtyCells[i] = 1;
-                inFrame = false;
+                // VR-01: 若在 BeginFrame..EndFrame 帧内收到 -223，保持 inFrame 不变并标记 pendingCells，
+                // 确保同帧后续像素能在 EndFrame 时正确提交到 DisplayPixels，不再留黑屏。
+                if (inFrame)
+                {
+                    for (int i = 0; i < pendingCells.Length; i++) pendingCells[i] = 1;
+                }
+                else
+                {
+                    for (int i = 0; i < dirtyCells.Length; i++) dirtyCells[i] = 1;
+                }
             }
         }
 

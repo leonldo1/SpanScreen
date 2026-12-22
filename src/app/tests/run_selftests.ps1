@@ -29,7 +29,10 @@ $tests = @(
   "--wbcheck",
   "--viewercheck",
   "--invitecheck",
-  "--assistcheck"
+  "--assistcheck",
+  "--collab-selftest",
+  "--appshare-selftest",
+  "--audio-selftest"
 )
 
 $fail = 0

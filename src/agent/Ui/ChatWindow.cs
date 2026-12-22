@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -44,7 +45,8 @@ namespace NewLanVnc
         readonly Dictionary<int, FileCard> recvCards = new Dictionary<int, FileCard>();
         readonly Dictionary<int, FolderCard> sendFolders = new Dictionary<int, FolderCard>();
         DispatcherUnhandledExceptionEventHandler uiErrorHandler;
-        bool peerClosed;
+        volatile bool peerClosed;
+        volatile bool windowClosed;
 
         public bool PeerInitiatedClose { get; private set; }
 
@@ -68,7 +70,9 @@ namespace NewLanVnc
             MinWidth = 600;
             MinHeight = 420;
             WindowStartupLocation = WindowStartupLocation.CenterScreen;
-            Background = Theme.Background;
+            Background = Theme.Brush("bg");
+            Foreground = Theme.Brush("text");
+            Theme.ApplyWindowChrome(this);
             FontFamily = Theme.Font;
             FontSize = 13;
             UseLayoutRounding = true;
@@ -86,7 +90,7 @@ namespace NewLanVnc
             // 顶栏
             Border header = new Border();
             header.Background = Theme.Brush("surface");
-            header.BorderBrush = Theme.Border;
+            header.BorderBrush = Theme.Brush("border");
             header.BorderThickness = new Thickness(0, 0, 0, 1);
             header.Padding = new Thickness(16, 8, 16, 8);
             Grid headerGrid = new Grid();
@@ -98,7 +102,7 @@ namespace NewLanVnc
             avatar.Width = 36;
             avatar.Height = 36;
             avatar.CornerRadius = new CornerRadius(18);
-            avatar.Background = Theme.AccentSoft;
+            avatar.Background = Theme.Brush("accentSoft");
             avatar.BorderBrush = Theme.Brush("accentBorder");
             avatar.BorderThickness = new Thickness(1);
             avatar.VerticalAlignment = VerticalAlignment.Center;
@@ -106,7 +110,7 @@ namespace NewLanVnc
             avatarText.Text = "控";
             avatarText.FontSize = 15;
             avatarText.FontWeight = FontWeights.SemiBold;
-            avatarText.Foreground = Theme.Accent;
+            avatarText.Foreground = Theme.Brush("accent");
             avatarText.HorizontalAlignment = HorizontalAlignment.Center;
             avatarText.VerticalAlignment = VerticalAlignment.Center;
             avatar.Child = avatarText;
@@ -122,19 +126,19 @@ namespace NewLanVnc
             peerName.Text = peer;
             peerName.FontSize = 14.5;
             peerName.FontWeight = FontWeights.SemiBold;
-            peerName.Foreground = Theme.Text;
+            peerName.Foreground = Theme.Brush("text");
             peerName.TextTrimming = TextTrimming.CharacterEllipsis;
             peerName.MaxWidth = 260;
             peerLine.Children.Add(peerName);
-            peerLine.Children.Add(MakeChip("TLS 加密", Theme.AccentSoft, Theme.Accent, new Thickness(8, 0, 0, 0)));
-            connChip = MakeChip("已连接", Theme.GreenSoft, Theme.Green, new Thickness(6, 0, 0, 0));
+            peerLine.Children.Add(MakeChip("TLS 加密", Theme.Brush("accentSoft"), Theme.Brush("accent"), new Thickness(8, 0, 0, 0)));
+            connChip = MakeChip("已连接", Theme.Brush("greenSoft"), Theme.Brush("green"), new Thickness(6, 0, 0, 0));
             connChipText = (TextBlock)connChip.Child;
             peerLine.Children.Add(connChip);
             peerBox.Children.Add(peerLine);
             TextBlock sub = new TextBlock();
             sub.Text = "聊天记录不保存；可直接拖入文件/图片，Enter 发送，Shift+Enter 换行。";
             sub.FontSize = 11;
-            sub.Foreground = Theme.Muted;
+            sub.Foreground = Theme.Brush("muted");
             sub.Margin = new Thickness(0, 4, 0, 0);
             sub.TextTrimming = TextTrimming.CharacterEllipsis;
             peerBox.Children.Add(sub);
@@ -145,21 +149,21 @@ namespace NewLanVnc
 
             // 断开提示
             offlineBanner = new Border();
-            offlineBanner.Background = Theme.AmberSoft;
-            offlineBanner.BorderBrush = Theme.Amber;
+            offlineBanner.Background = Theme.Brush("amberSoft");
+            offlineBanner.BorderBrush = Theme.Brush("amber");
             offlineBanner.BorderThickness = new Thickness(0, 0, 0, 1);
             offlineBanner.Padding = new Thickness(16, 7, 16, 7);
             offlineBanner.Visibility = Visibility.Collapsed;
             TextBlock offlineText = new TextBlock();
             offlineText.Text = "对方已断开聊天，窗口保留，输入已禁用。";
             offlineText.FontSize = 12;
-            offlineText.Foreground = Theme.Amber;
+            offlineText.Foreground = Theme.Brush("amberInk");
             offlineBanner.Child = offlineText;
             Grid.SetRow(offlineBanner, 1);
             root.Children.Add(offlineBanner);
 
             // 消息区
-            scroll.Background = Theme.Background;
+            scroll.Background = Theme.Brush("bg");
             scroll.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
             scroll.HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled;
             scroll.Padding = new Thickness(14, 14, 18, 16);
@@ -171,14 +175,14 @@ namespace NewLanVnc
             emptyHint = new TextBlock();
             emptyHint.Text = "可以开始聊天，或把文件/文件夹拖进窗口。";
             emptyHint.FontSize = 12;
-            emptyHint.Foreground = Theme.Muted;
+            emptyHint.Foreground = Theme.Brush("muted");
             emptyHint.HorizontalAlignment = HorizontalAlignment.Center;
             emptyHint.Margin = new Thickness(0, 14, 0, 0);
 
             // 输入区
             Border composer = new Border();
             composer.Background = Theme.Brush("surface");
-            composer.BorderBrush = Theme.Border;
+            composer.BorderBrush = Theme.Brush("border");
             composer.BorderThickness = new Thickness(0, 1, 0, 0);
             composer.Padding = new Thickness(16, 10, 16, 8);
             StackPanel composerStack = new StackPanel();
@@ -191,7 +195,10 @@ namespace NewLanVnc
             input.AcceptsReturn = true;
             input.TextWrapping = TextWrapping.Wrap;
             input.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
-            input.BorderBrush = Theme.BorderStrong;
+            input.Background = Theme.Brush("surface2");
+            input.Foreground = Theme.Brush("text");
+            input.CaretBrush = Theme.Brush("text");
+            input.BorderBrush = Theme.Brush("borderStrong");
             input.BorderThickness = new Thickness(1);
             input.Padding = new Thickness(8, 6, 8, 6);
             input.FontSize = 13;
@@ -205,9 +212,9 @@ namespace NewLanVnc
             btnSend.Content = "发送";
             btnSend.Width = 76;
             btnSend.Margin = new Thickness(10, 0, 0, 0);
-            btnSend.Background = Theme.Accent;
-            btnSend.Foreground = Brushes.White;
-            btnSend.BorderBrush = Theme.Accent;
+            btnSend.Background = Theme.Brush("accentBtn");
+            btnSend.Foreground = Theme.Brush("onAccent");
+            btnSend.BorderBrush = Theme.Brush("accentBtn");
             btnSend.FontWeight = FontWeights.SemiBold;
             btnSend.Click += delegate { SendText(); };
             Theme.Id(btnSend, "ChatSend");
@@ -218,11 +225,11 @@ namespace NewLanVnc
             StackPanel actions = new StackPanel();
             actions.Orientation = Orientation.Horizontal;
             actions.Margin = new Thickness(0, 7, 0, 0);
-            btnFile = Theme.SmallButton("发送文件…");
+            btnFile = MakeSmallButton("发送文件…");
             btnFile.Click += delegate { PickFiles(); };
             Theme.Id(btnFile, "ChatPickFile");
             actions.Children.Add(btnFile);
-            btnFolder = Theme.SmallButton("打开接收文件夹");
+            btnFolder = MakeSmallButton("打开接收文件夹");
             btnFolder.Margin = new Thickness(8, 0, 0, 0);
             btnFolder.Click += delegate { OpenReceiveFolder(); };
             Theme.Id(btnFolder, "ChatOpenFolder");
@@ -230,7 +237,7 @@ namespace NewLanVnc
             TextBlock dragHint = new TextBlock();
             dragHint.Text = "也可以把文件/文件夹拖进窗口";
             dragHint.FontSize = 10.5;
-            dragHint.Foreground = Theme.Muted;
+            dragHint.Foreground = Theme.Brush("muted");
             dragHint.VerticalAlignment = VerticalAlignment.Center;
             dragHint.Margin = new Thickness(10, 0, 0, 0);
             actions.Children.Add(dragHint);
@@ -242,7 +249,7 @@ namespace NewLanVnc
             Border statusBar = new Border();
             statusBar.Height = 26;
             statusBar.Background = Theme.Brush("surface2");
-            statusBar.BorderBrush = Theme.Border;
+            statusBar.BorderBrush = Theme.Brush("border");
             statusBar.BorderThickness = new Thickness(0, 1, 0, 0);
             statusBar.Padding = new Thickness(16, 0, 16, 0);
             Grid statusGrid = new Grid();
@@ -255,13 +262,13 @@ namespace NewLanVnc
             statusDot = new System.Windows.Shapes.Ellipse();
             statusDot.Width = 7;
             statusDot.Height = 7;
-            statusDot.Fill = Theme.Green;
+            statusDot.Fill = Theme.Brush("green");
             statusDot.VerticalAlignment = VerticalAlignment.Center;
             statusLeftPanel.Children.Add(statusDot);
             statusLeft = new TextBlock();
             statusLeft.Text = "已连接 · TLS 加密";
             statusLeft.FontSize = 11;
-            statusLeft.Foreground = Theme.Muted;
+            statusLeft.Foreground = Theme.Brush("muted");
             statusLeft.Margin = new Thickness(6, 0, 0, 0);
             statusLeft.VerticalAlignment = VerticalAlignment.Center;
             Theme.Id(statusLeft, "ChatStatusLeft");
@@ -271,7 +278,7 @@ namespace NewLanVnc
             statusRight = new TextBlock();
             statusRight.Text = "就绪";
             statusRight.FontSize = 11;
-            statusRight.Foreground = Theme.Muted;
+            statusRight.Foreground = Theme.Brush("muted");
             statusRight.VerticalAlignment = VerticalAlignment.Center;
             Theme.Id(statusRight, "ChatStatusRight");
             Grid.SetColumn(statusRight, 1);
@@ -282,7 +289,7 @@ namespace NewLanVnc
             // 拖入遮罩
             dropOverlay = new Border();
             dropOverlay.Background = Theme.Brush("dropOverlay");
-            dropOverlay.BorderBrush = Theme.Accent;
+            dropOverlay.BorderBrush = Theme.Brush("accent");
             dropOverlay.BorderThickness = new Thickness(2);
             dropOverlay.Visibility = Visibility.Collapsed;
             dropOverlay.IsHitTestVisible = false;
@@ -298,7 +305,7 @@ namespace NewLanVnc
             dropText.Text = "松开即可发送";
             dropText.FontSize = 14;
             dropText.FontWeight = FontWeights.SemiBold;
-            dropText.Foreground = Theme.Accent;
+            dropText.Foreground = Theme.Brush("accent");
             dropBox.Child = dropText;
             dropOverlay.Child = dropBox;
             Grid.SetRow(dropOverlay, 2);
@@ -333,6 +340,7 @@ namespace NewLanVnc
             Closed += delegate { Theme.Changed -= ApplyThemeNow; };
             Closed += delegate
             {
+                windowClosed = true;
                 hub.PeerText -= OnPeerText;
                 hub.SystemMessage -= OnSystemMessage;
                 hub.SendBegin -= OnSendBegin;
@@ -392,12 +400,25 @@ namespace NewLanVnc
             return b;
         }
 
+        static Button MakeSmallButton(string text)
+        {
+            Button b = new Button();
+            b.Content = text;
+            b.FontSize = 11;
+            b.Padding = new Thickness(8, 2, 8, 2);
+            b.MinHeight = 24;
+            b.BorderBrush = Theme.Brush("borderStrong");
+            b.Background = Theme.Brush("surface2");
+            b.Foreground = Theme.Brush("text");
+            return b;
+        }
+
         void AddSystem(string text)
         {
             TextBlock t = new TextBlock();
             t.Text = "· " + text;
             t.FontSize = 11;
-            t.Foreground = Theme.Muted;
+            t.Foreground = Theme.Brush("muted");
             t.HorizontalAlignment = HorizontalAlignment.Center;
             t.Margin = new Thickness(0, 6, 0, 10);
             t.TextWrapping = TextWrapping.Wrap;
@@ -412,6 +433,8 @@ namespace NewLanVnc
                 Dispatcher.BeginInvoke(new Action(delegate
                 {
                     Background = Theme.Brush("bg");
+                    Foreground = Theme.Brush("text");
+                    Theme.ApplyWindowChrome(this);
                     UiKit.Rethemize(this);
                 }));
             }
@@ -427,21 +450,21 @@ namespace NewLanVnc
             StackPanel sp = new StackPanel();
             Border bubble = new Border();
             bubble.Background = Theme.Brush(own ? "ownBubble" : "surface");
-            bubble.BorderBrush = own ? Theme.Brush("ownBubbleBorder") : Theme.Border;
+            bubble.BorderBrush = own ? Theme.Brush("ownBubbleBorder") : Theme.Brush("border");
             bubble.BorderThickness = new Thickness(1);
             bubble.CornerRadius = new CornerRadius(10);
             bubble.Padding = new Thickness(12, 9, 12, 9);
             TextBlock t = new TextBlock();
             t.Text = text ?? "";
             t.FontSize = 13;
-            t.Foreground = Theme.Text;
+            t.Foreground = Theme.Brush("text");
             t.TextWrapping = TextWrapping.Wrap;
             bubble.Child = t;
             sp.Children.Add(bubble);
             TextBlock meta = new TextBlock();
             meta.Text = who + " · " + Time();
             meta.FontSize = 10.5;
-            meta.Foreground = Theme.Muted;
+            meta.Foreground = Theme.Brush("muted");
             meta.Margin = new Thickness(2, 4, 2, 0);
             meta.HorizontalAlignment = own ? HorizontalAlignment.Right : HorizontalAlignment.Left;
             sp.Children.Add(meta);
@@ -528,47 +551,119 @@ namespace NewLanVnc
             foreach (string dir in dirs) SendFolder(dir);
         }
 
+        sealed class FolderWalkNode
+        {
+            public string Dir;
+            public string Rel;
+            public int Depth;
+        }
+
         void SendFolder(string dir)
         {
             string root = Path.GetFileName(dir.TrimEnd('\\', '/'));
             if (string.IsNullOrEmpty(root)) root = "folder";
-            List<string> files = new List<string>();
-            List<string> rels = new List<string>();
-            CollectFiles(dir, root, files, rels);
-            if (files.Count == 0)
+            statusRight.Text = "正在扫描文件夹 " + root + "…";
+            // UI-06: 目录遍历改在后台线程迭代执行，跳过软链/Junction 并限制深度与数量，避免 UI 卡死或栈溢出。
+            Task.Run(delegate
             {
-                AddSystem("文件夹为空：" + root);
-                return;
-            }
-            long total = 0;
-            Dictionary<int, long> sizes = new Dictionary<int, long>();
-            int[] ids;
-            try { ids = hub.SendFiles(files.ToArray(), rels.ToArray()); }
-            catch (Exception e) { AddSystem("发送失败：" + e.Message); return; }
-            for (int i = 0; i < files.Count; i++)
-            {
-                long sz = 0;
-                try { sz = new FileInfo(files[i]).Length; } catch (Exception) { }
-                total += sz;
-                if (i < ids.Length) sizes[ids[i]] = sz;
-            }
-            FolderCard fc = new FolderCard(this, root, files.Count, total);
-            fc.SetSizes(sizes);
-            for (int i = 0; i < ids.Length; i++) sendFolders[ids[i]] = fc;
-            statusRight.Text = "正在发送文件夹 " + root;
+                List<string> files = new List<string>();
+                List<string> rels = new List<string>();
+                List<long> fileSizes = new List<long>();
+                bool truncated;
+                CollectFiles(dir, root, files, rels, fileSizes, out truncated);
+                try
+                {
+                    Dispatcher.BeginInvoke((Action)delegate
+                    {
+                        if (windowClosed || peerClosed) return;
+                        if (files.Count == 0)
+                        {
+                            AddSystem("文件夹为空或仅含已跳过的符号链接：" + root);
+                            statusRight.Text = "就绪";
+                            return;
+                        }
+                        if (truncated)
+                            AddSystem("提示：文件夹超出单次 5000 文件或 32 层深度上限，已截断。");
+                        long total = 0;
+                        Dictionary<int, long> sizes = new Dictionary<int, long>();
+                        int[] ids;
+                        try { ids = hub.SendFiles(files.ToArray(), rels.ToArray()); }
+                        catch (Exception e) { AddSystem("发送失败：" + e.Message); return; }
+                        for (int i = 0; i < files.Count; i++)
+                        {
+                            long sz = i < fileSizes.Count ? fileSizes[i] : 0;
+                            total += sz;
+                            if (i < ids.Length) sizes[ids[i]] = sz;
+                        }
+                        FolderCard fc = new FolderCard(this, root, files.Count, total);
+                        fc.SetSizes(sizes);
+                        for (int i = 0; i < ids.Length; i++) sendFolders[ids[i]] = fc;
+                        statusRight.Text = "正在发送文件夹 " + root;
+                    });
+                }
+                catch (Exception) { }
+            });
         }
 
-        static void CollectFiles(string dir, string relDir, List<string> files, List<string> rels)
+        static void CollectFiles(string dir, string relDir, List<string> files, List<string> rels,
+            List<long> sizes, out bool truncated)
         {
+            const int MaxDepth = 32;
+            const int MaxFiles = 5000;
+            truncated = false;
             try
             {
-                foreach (string f in Directory.EnumerateFiles(dir))
+                if ((File.GetAttributes(dir) & FileAttributes.ReparsePoint) != 0) return;
+                Queue<FolderWalkNode> q = new Queue<FolderWalkNode>();
+                q.Enqueue(new FolderWalkNode { Dir = dir, Rel = relDir, Depth = 0 });
+                while (q.Count > 0)
                 {
-                    files.Add(f);
-                    rels.Add(relDir + "/" + Path.GetFileName(f));
+                    FolderWalkNode cur = q.Dequeue();
+                    try
+                    {
+                        foreach (string f in Directory.EnumerateFiles(cur.Dir))
+                        {
+                            if (files.Count >= MaxFiles) { truncated = true; return; }
+                            try
+                            {
+                                FileInfo fi = new FileInfo(f);
+                                if ((fi.Attributes & FileAttributes.ReparsePoint) != 0) continue;
+                                files.Add(f);
+                                rels.Add(cur.Rel + "/" + fi.Name);
+                                sizes.Add(fi.Length);
+                            }
+                            catch (Exception) { }
+                        }
+                        if (cur.Depth >= MaxDepth)
+                        {
+                            try
+                            {
+                                foreach (string ignored in Directory.EnumerateDirectories(cur.Dir))
+                                {
+                                    truncated = true;
+                                    break;
+                                }
+                            }
+                            catch (Exception) { }
+                            continue;
+                        }
+                        foreach (string d in Directory.EnumerateDirectories(cur.Dir))
+                        {
+                            try
+                            {
+                                if ((File.GetAttributes(d) & FileAttributes.ReparsePoint) != 0) continue;
+                                q.Enqueue(new FolderWalkNode
+                                {
+                                    Dir = d,
+                                    Rel = cur.Rel + "/" + Path.GetFileName(d),
+                                    Depth = cur.Depth + 1
+                                });
+                            }
+                            catch (Exception) { }
+                        }
+                    }
+                    catch (Exception) { }
                 }
-                foreach (string d in Directory.EnumerateDirectories(dir))
-                    CollectFiles(d, relDir + "/" + Path.GetFileName(d), files, rels);
             }
             catch (Exception) { }
         }
@@ -692,7 +787,7 @@ namespace NewLanVnc
             card.SetStatus("正在接收 0%");
             statusRight.Text = "正在接收 " + name + " 0%";
             if (first && ChatFiles.NeedsConfirm(name, size))
-                AddSystem("安全提示：正在接收可执行/大文件 " + name + "，会自动保存，但不会自动运行。");
+                AddSystem("安全提示：高危/大文件 " + name + " 已通过确认并开始接收，仅保存不会自动运行。");
         }
 
         void OnReceiveProgress(int id, string name, int percent)
@@ -713,6 +808,12 @@ namespace NewLanVnc
                 recvCards[id] = card;
             }
             card.SetProgress(100);
+            if (string.IsNullOrEmpty(path))
+            {
+                card.SetStatus("已拖放至目标窗口");
+                statusRight.Text = "已放置 " + name;
+                return;
+            }
             string savedDir = Path.GetDirectoryName(path);
             card.SetStatus(string.IsNullOrEmpty(savedDir) ? "已保存" : "已保存到 " + savedDir);
             card.AddOpenActions(path);
@@ -764,8 +865,8 @@ namespace NewLanVnc
             connChipText.Text = "已断开";
             connChip.Background = Theme.Brush("chipOff");
             connChip.BorderBrush = Theme.Brush("chipOffBorder");
-            connChipText.Foreground = Theme.Muted;
-            statusDot.Fill = Theme.GrayDot;
+            connChipText.Foreground = Theme.Brush("muted");
+            statusDot.Fill = Theme.Brush("faint");
             statusLeft.Text = "已断开 · 窗口保留";
             statusRight.Text = "已断开";
             AddSystem("对方已断开聊天。");
@@ -820,6 +921,13 @@ namespace NewLanVnc
 
         void OpenPath(string path)
         {
+            // UI-12: 可执行/脚本/快捷方式必须经显式二次确认（默认选否）才允许打开执行。
+            if (ChatFiles.NeedsConfirm(Path.GetFileName(path), 0) &&
+                MessageBox.Show(this,
+                    "「" + Path.GetFileName(path) + "」属于可执行或脚本文件，直接打开会执行其中代码。\r\n确定要打开吗？",
+                    "安全确认", MessageBoxButton.YesNo, MessageBoxImage.Warning,
+                    MessageBoxResult.No) != MessageBoxResult.Yes)
+                return;
             if (!ShellLauncher.OpenFile(path)) AddSystem("打开失败：路径无效或不存在。");
         }
 
@@ -850,7 +958,7 @@ namespace NewLanVnc
 
                 Border card = new Border();
                 card.Background = Theme.Brush(own ? "ownCard" : "surface");
-                card.BorderBrush = own ? Theme.Brush("ownBubbleBorder") : Theme.Border;
+                card.BorderBrush = own ? Theme.Brush("ownBubbleBorder") : Theme.Brush("border");
                 card.BorderThickness = new Thickness(1);
                 card.CornerRadius = new CornerRadius(10);
                 card.Padding = new Thickness(12, 10, 12, 10);
@@ -864,7 +972,7 @@ namespace NewLanVnc
                 icon.Width = 34;
                 icon.Height = 34;
                 icon.CornerRadius = new CornerRadius(8);
-                icon.Background = Theme.AccentSoft;
+                icon.Background = Theme.Brush("accentSoft");
                 TextBlock iconText = new TextBlock();
                 iconText.Text = "📄";
                 iconText.FontSize = 17;
@@ -878,13 +986,13 @@ namespace NewLanVnc
                 nameBlock.Text = name;
                 nameBlock.FontSize = 12.5;
                 nameBlock.FontWeight = FontWeights.SemiBold;
-                nameBlock.Foreground = Theme.Text;
+                nameBlock.Foreground = Theme.Brush("text");
                 nameBlock.TextWrapping = TextWrapping.Wrap;
                 texts.Children.Add(nameBlock);
                 TextBlock sizeBlock = new TextBlock();
                 sizeBlock.Text = ChatFiles.FormatSize(size);
                 sizeBlock.FontSize = 11;
-                sizeBlock.Foreground = Theme.Muted;
+                sizeBlock.Foreground = Theme.Brush("muted");
                 sizeBlock.Margin = new Thickness(0, 3, 0, 0);
                 texts.Children.Add(sizeBlock);
                 main.Children.Add(texts);
@@ -901,7 +1009,7 @@ namespace NewLanVnc
                 bar = new ProgressBar();
                 bar.Height = 4;
                 bar.Maximum = 100;
-                bar.Foreground = Theme.Accent;
+                bar.Foreground = Theme.Brush("accent");
                 bar.Background = Theme.Brush("surface3");
                 bar.BorderThickness = new Thickness(0);
                 bar.Margin = new Thickness(0, 8, 0, 0);
@@ -909,7 +1017,7 @@ namespace NewLanVnc
 
                 status = new TextBlock();
                 status.FontSize = 11;
-                status.Foreground = Theme.Muted;
+                status.Foreground = Theme.Brush("muted");
                 status.TextWrapping = TextWrapping.Wrap;
                 status.Margin = new Thickness(0, 6, 0, 0);
                 status.Text = "准备中";
@@ -924,7 +1032,7 @@ namespace NewLanVnc
                 TextBlock meta = new TextBlock();
                 meta.Text = (own ? "我" : owner.peer) + " · " + ChatWindow.Time();
                 meta.FontSize = 10.5;
-                meta.Foreground = Theme.Muted;
+                meta.Foreground = Theme.Brush("muted");
                 meta.Margin = new Thickness(2, 4, 2, 0);
                 meta.HorizontalAlignment = own ? HorizontalAlignment.Right : HorizontalAlignment.Left;
                 wrap.Children.Add(meta);
@@ -951,10 +1059,10 @@ namespace NewLanVnc
             public void AddOpenActions(string path)
             {
                 actions.Children.Clear();
-                Button open = Theme.SmallButton("打开文件");
+                Button open = ChatWindow.MakeSmallButton("打开文件");
                 open.Click += delegate { owner.OpenPath(path); };
                 actions.Children.Add(open);
-                Button folder = Theme.SmallButton("打开所在文件夹");
+                Button folder = ChatWindow.MakeSmallButton("打开所在文件夹");
                 folder.Margin = new Thickness(8, 0, 0, 0);
                 folder.Click += delegate { owner.OpenContaining(path); };
                 actions.Children.Add(folder);
@@ -1019,7 +1127,7 @@ namespace NewLanVnc
                 icon.Width = 34;
                 icon.Height = 34;
                 icon.CornerRadius = new CornerRadius(8);
-                icon.Background = Theme.AccentSoft;
+                icon.Background = Theme.Brush("accentSoft");
                 TextBlock iconText = new TextBlock();
                 iconText.Text = "📁";
                 iconText.FontSize = 17;
@@ -1033,13 +1141,13 @@ namespace NewLanVnc
                 nameBlock.Text = name;
                 nameBlock.FontSize = 12.5;
                 nameBlock.FontWeight = FontWeights.SemiBold;
-                nameBlock.Foreground = Theme.Text;
+                nameBlock.Foreground = Theme.Brush("text");
                 nameBlock.TextWrapping = TextWrapping.Wrap;
                 texts.Children.Add(nameBlock);
                 TextBlock sizeBlock = new TextBlock();
                 sizeBlock.Text = count + " 个文件 · " + ChatFiles.FormatSize(total);
                 sizeBlock.FontSize = 11;
-                sizeBlock.Foreground = Theme.Muted;
+                sizeBlock.Foreground = Theme.Brush("muted");
                 sizeBlock.Margin = new Thickness(0, 3, 0, 0);
                 texts.Children.Add(sizeBlock);
                 main.Children.Add(texts);
@@ -1048,7 +1156,7 @@ namespace NewLanVnc
                 bar = new ProgressBar();
                 bar.Height = 4;
                 bar.Maximum = 100;
-                bar.Foreground = Theme.Accent;
+                bar.Foreground = Theme.Brush("accent");
                 bar.Background = Theme.Brush("surface3");
                 bar.BorderThickness = new Thickness(0);
                 bar.Margin = new Thickness(0, 8, 0, 0);
@@ -1056,7 +1164,7 @@ namespace NewLanVnc
 
                 status = new TextBlock();
                 status.FontSize = 11;
-                status.Foreground = Theme.Muted;
+                status.Foreground = Theme.Brush("muted");
                 status.TextWrapping = TextWrapping.Wrap;
                 status.Margin = new Thickness(0, 6, 0, 0);
                 status.Text = "准备发送";
@@ -1066,7 +1174,7 @@ namespace NewLanVnc
                 TextBlock meta = new TextBlock();
                 meta.Text = "我 · " + ChatWindow.Time();
                 meta.FontSize = 10.5;
-                meta.Foreground = Theme.Muted;
+                meta.Foreground = Theme.Brush("muted");
                 meta.Margin = new Thickness(2, 4, 2, 0);
                 meta.HorizontalAlignment = HorizontalAlignment.Right;
                 wrap.Children.Add(meta);

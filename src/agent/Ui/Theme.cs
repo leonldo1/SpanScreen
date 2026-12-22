@@ -131,15 +131,17 @@ namespace NewLanVnc
         static readonly Dictionary<string, SolidColorBrush> cache = new Dictionary<string, SolidColorBrush>();
 
         /// <summary>
-        /// 浅色令牌的 ARGB → 令牌名。用于"运行中切主题"时把已有控件按颜色反查重上色
+        /// 浅色/深色令牌的 ARGB → 令牌名。用于"运行中切主题"时把已有控件按颜色反查重上色
         ///（聊天窗、旧对话框都是代码里一次性上色的，没有绑定）。
+        /// UI-09: 同时建立深色反查表，支持深色 → 浅色双向切换。
         /// </summary>
-        static readonly Dictionary<uint, string> lightLookup = BuildLightLookup();
+        static readonly Dictionary<uint, string> lightLookup = BuildLookup(LightTokens);
+        static readonly Dictionary<uint, string> darkLookup = BuildLookup(DarkTokens);
 
-        static Dictionary<uint, string> BuildLightLookup()
+        static Dictionary<uint, string> BuildLookup(Dictionary<string, uint> source)
         {
             Dictionary<uint, string> map = new Dictionary<uint, string>();
-            foreach (KeyValuePair<string, uint> kv in LightTokens)
+            foreach (KeyValuePair<string, uint> kv in source)
             {
                 // 同一 ARGB 可能对应多个令牌（如 surface2/surface3），保留第一个即可。
                 if (!map.ContainsKey(kv.Value)) map[kv.Value] = kv.Key;
@@ -147,11 +149,22 @@ namespace NewLanVnc
             return map;
         }
 
-        /// <summary>把一个浅色 ARGB 反查成令牌名；找不到返回 null。</summary>
-        internal static string TokenForLightArgb(uint argb)
+        /// <summary>把当前界面上的画刷 ARGB 反查成令牌名（支持浅/深双向切换）；找不到返回 null。</summary>
+        internal static string TokenForArgb(uint argb)
         {
             string token;
-            return lightLookup.TryGetValue(argb, out token) ? token : null;
+            // 切到深色后界面上旧控件仍是浅色 ARGB（优先查 lightLookup）；
+            // 切到浅色后界面上旧控件仍是深色 ARGB（优先查 darkLookup）。
+            Dictionary<uint, string> primary = IsDark ? lightLookup : darkLookup;
+            Dictionary<uint, string> secondary = IsDark ? darkLookup : lightLookup;
+            if (primary.TryGetValue(argb, out token)) return token;
+            return secondary.TryGetValue(argb, out token) ? token : null;
+        }
+
+        /// <summary>兼容旧签名：转发至双向反查。</summary>
+        internal static string TokenForLightArgb(uint argb)
+        {
+            return TokenForArgb(argb);
         }
 
         static bool installed;
@@ -272,6 +285,25 @@ namespace NewLanVnc
             Apply(true);
         }
 
+        /// <summary>
+        /// UI-15: 仅在当前进程内存里切换主题（不写 HKCU 注册表），供 --uicheck/--wbcheck/--docshot 等自检使用，
+        /// 避免测试进程修改或污染宿主机用户的真实主题偏好。
+        /// </summary>
+        internal static void SetInMemory(ThemeKind kind)
+        {
+            bool dark = kind == ThemeKind.Dark || (kind == ThemeKind.System && SystemPrefersDark());
+            IsDark = dark;
+            lock (cache) cache.Clear();
+            Action h = Changed;
+            if (h != null) h();
+        }
+
+        /// <summary>按注册表偏好重新应用内存主题（不写注册表）。</summary>
+        internal static void RestoreFromPreference()
+        {
+            Apply(true);
+        }
+
         [DllImport("dwmapi.dll")]
         static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
 
@@ -379,29 +411,54 @@ namespace NewLanVnc
 
         static Style BuildScrollBarStyle()
         {
+            string thumbIdle = IsDark ? "#52FFFFFF" : "#4D101828";
+            string thumbHover = TokenHex("textDim");
+            string thumbDrag = IsDark ? "#B8FFFFFF" : "#8C101828";
+            return BuildScrollBarStyleCore(10.0, "Transparent", null, thumbIdle, thumbHover, thumbDrag, 3);
+        }
+
+        /// <summary>
+        /// 远程画面黑底画布专用的高对比滚动条样式（独立于系统浅/深色主题）：
+        /// 轨道和滑块在纯黑背景下默认即清晰可见，悬停/拖动时进一步提亮。
+        /// </summary>
+        public static Style BuildDarkCanvasScrollBarStyle()
+        {
+            return BuildScrollBarStyleCore(12.0, "#FF1A1E26", "#30FFFFFF",
+                "#FF747E91", "#FFA3AEC2", "#FFD1D9E6", 4);
+        }
+
+        static Style BuildScrollBarStyleCore(double size, string railBg, string railBorder,
+            string thumbIdle, string thumbHover, string thumbDrag, int radius)
+        {
             Style s = new Style(typeof(ScrollBar));
-            s.Setters.Add(new Setter(FrameworkElement.WidthProperty, 10.0));
+            s.Setters.Add(new Setter(FrameworkElement.WidthProperty, size));
             s.Setters.Add(new Setter(Control.BackgroundProperty, Brushes.Transparent));
-            s.Setters.Add(new Setter(Control.TemplateProperty, BuildScrollTemplate(true)));
+            s.Setters.Add(new Setter(Control.TemplateProperty,
+                BuildScrollTemplate(true, railBg, railBorder, thumbIdle, thumbHover, thumbDrag, radius)));
             Trigger horizontal = new Trigger();
             horizontal.Property = ScrollBar.OrientationProperty;
             horizontal.Value = Orientation.Horizontal;
             horizontal.Setters.Add(new Setter(FrameworkElement.WidthProperty, double.NaN));
-            horizontal.Setters.Add(new Setter(FrameworkElement.HeightProperty, 10.0));
-            horizontal.Setters.Add(new Setter(Control.TemplateProperty, BuildScrollTemplate(false)));
+            horizontal.Setters.Add(new Setter(FrameworkElement.HeightProperty, size));
+            horizontal.Setters.Add(new Setter(Control.TemplateProperty,
+                BuildScrollTemplate(false, railBg, railBorder, thumbIdle, thumbHover, thumbDrag, radius)));
             s.Triggers.Add(horizontal);
             return s;
         }
 
-        static ControlTemplate BuildScrollTemplate(bool vertical)
+        static ControlTemplate BuildScrollTemplate(bool vertical, string railBg, string railBorder,
+            string thumbIdle, string thumbHover, string thumbDrag, int radius)
         {
             // Track 的三个子件是 CLR 属性，FrameworkElementFactory 只能设依赖属性，
             // 所以这里直接用 XAML 解析（Track/Thumb/RepeatButton 的组合最稳）。
+            string borderAttrs = string.IsNullOrEmpty(railBorder)
+                ? ""
+                : (" BorderBrush='" + railBorder + "' BorderThickness='" + (vertical ? "1,0,0,0" : "0,1,0,0") + "'");
             string xaml = @"
 <ControlTemplate xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation'
                  xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml'
                  TargetType='{x:Type ScrollBar}'>
-  <Grid Background='Transparent'>
+  <Border Background='__RAILBG__'__RAILBORDER__>
     <Track x:Name='PART_Track' IsDirectionReversed='__REV__'>
       <Track.DecreaseRepeatButton>
         <RepeatButton Command='__DEC__' Opacity='0' Focusable='False' IsTabStop='False'/>
@@ -410,10 +467,13 @@ namespace NewLanVnc
         <Thumb>
           <Thumb.Template>
             <ControlTemplate TargetType='{x:Type Thumb}'>
-              <Border x:Name='thumb' Background='__TRACK__' CornerRadius='3' Margin='__MARGIN__'/>
+              <Border x:Name='thumb' Background='__IDLE__' CornerRadius='__RAD__' Margin='__MARGIN__'/>
               <ControlTemplate.Triggers>
                 <Trigger Property='IsMouseOver' Value='True'>
                   <Setter TargetName='thumb' Property='Background' Value='__HOVER__'/>
+                </Trigger>
+                <Trigger Property='IsDragging' Value='True'>
+                  <Setter TargetName='thumb' Property='Background' Value='__DRAG__'/>
                 </Trigger>
               </ControlTemplate.Triggers>
             </ControlTemplate>
@@ -424,14 +484,18 @@ namespace NewLanVnc
         <RepeatButton Command='__INC__' Opacity='0' Focusable='False' IsTabStop='False'/>
       </Track.IncreaseRepeatButton>
     </Track>
-  </Grid>
+  </Border>
 </ControlTemplate>";
             xaml = xaml.Replace("__REV__", vertical ? "True" : "False")
                 .Replace("__DEC__", vertical ? "{x:Static ScrollBar.PageUpCommand}" : "{x:Static ScrollBar.PageLeftCommand}")
                 .Replace("__INC__", vertical ? "{x:Static ScrollBar.PageDownCommand}" : "{x:Static ScrollBar.PageRightCommand}")
-                .Replace("__MARGIN__", vertical ? "2,0" : "0,2")
-                .Replace("__TRACK__", TokenHex("track"))
-                .Replace("__HOVER__", TokenHex("textDim"));
+                .Replace("__MARGIN__", vertical ? "2,1" : "1,2")
+                .Replace("__RAILBG__", railBg)
+                .Replace("__RAILBORDER__", borderAttrs)
+                .Replace("__IDLE__", thumbIdle)
+                .Replace("__HOVER__", thumbHover)
+                .Replace("__DRAG__", thumbDrag)
+                .Replace("__RAD__", radius.ToString());
             return (ControlTemplate)System.Windows.Markup.XamlReader.Parse(xaml);
         }
 
@@ -505,13 +569,13 @@ namespace NewLanVnc
                             ContentTemplate='{TemplateBinding SelectionBoxItemTemplate}'
                             ContentStringFormat='{TemplateBinding SelectionBoxItemStringFormat}'/>
           <ToggleButton x:Name='toggle' Focusable='False' ClickMode='Press'
-                        HorizontalAlignment='Right'
+                        HorizontalAlignment='Stretch' VerticalAlignment='Stretch'
                         IsChecked='{Binding IsDropDownOpen, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}'>
             <ToggleButton.Template>
               <ControlTemplate TargetType='{x:Type ToggleButton}'>
-                <Border Background='Transparent' Width='28'>
+                <Border Background='Transparent'>
                   <Path Data='M0,0 L5,5 L10,0' Stroke='__TEXTDIM__' StrokeThickness='1.4'
-                        HorizontalAlignment='Center' VerticalAlignment='Center'/>
+                        HorizontalAlignment='Right' VerticalAlignment='Center' Margin='0,0,10,0'/>
                 </Border>
               </ControlTemplate>
             </ToggleButton.Template>
@@ -623,7 +687,9 @@ namespace NewLanVnc
         {
             ThemeKind pref = Preference;
             bool dark = pref == ThemeKind.Dark || (pref == ThemeKind.System && SystemPrefersDark());
-            if (dark == IsDark && cache.Count > 0)
+            bool hasCache;
+            lock (cache) hasCache = cache.Count > 0;
+            if (dark == IsDark && hasCache)
             {
                 if (!notify) return;
                 // 同一主题也要让窗口刷新一次（首次 Install 后的首次绘制）

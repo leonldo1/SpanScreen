@@ -41,32 +41,58 @@ namespace NewLanVncViewer
         {
             lock (Lk)
             {
-                return LoadCore();
+                bool ok;
+                return LoadCore(out ok);
             }
         }
 
-        static List<HostEntry> LoadCore()
+        static List<HostEntry> LoadCore(out bool ok)
         {
+            ok = true;
             List<HostEntry> list = new List<HostEntry>();
-            try
+            string path = FilePath;
+            if (!File.Exists(path)) return list;
+            // VR-14: 区分文件不存在与瞬时 I/O 锁定，重试 3 次仍失败时置 ok=false 禁止 Update 覆盖清空主机库。
+            for (int attempt = 0; attempt < 3; attempt++)
             {
-                if (!File.Exists(FilePath)) return list;
-                foreach (string line in File.ReadAllLines(FilePath))
+                try
                 {
-                    string[] p = line.Split('|');
-                    if (p.Length < 2) continue;
-                    HostEntry e = new HostEntry();
-                    e.Name = Decode(p[0]);
-                    e.Address = p[1];
-                    e.Password = p.Length > 2 ? Decode(p[2]) : "";
-                    // 第 4 字段是明文时间戳；旧三字段文件读不到就是 0（从未连接）
-                    if (p.Length > 3) long.TryParse(p[3], out e.LastConnected);
-                    if (p.Length > 4) e.Plain = p[4] == "1";
-                    if (e.Address.Length > 0) list.Add(e);
+                    list.Clear();
+                    foreach (string line in File.ReadAllLines(path))
+                    {
+                        string[] p = line.Split('|');
+                        if (p.Length < 2) continue;
+                        HostEntry e = new HostEntry();
+                        e.Name = Decode(p[0]);
+                        e.Address = SanitizeField(p[1]);
+                        e.Password = p.Length > 2 ? Decode(p[2]) : "";
+                        // 第 4 字段是明文时间戳；旧三字段文件读不到就是 0（从未连接）
+                        if (p.Length > 3) long.TryParse(p[3], out e.LastConnected);
+                        if (p.Length > 4) e.Plain = p[4] == "1";
+                        if (e.Address.Length > 0) list.Add(e);
+                    }
+                    ok = true;
+                    return list;
+                }
+                catch (FileNotFoundException)
+                {
+                    ok = true;
+                    return new List<HostEntry>();
+                }
+                catch (Exception)
+                {
+                    System.Threading.Thread.Sleep(50);
                 }
             }
-            catch (Exception) { }
+            ok = false;
+            Log.Write("host store load failed after retries; preserving existing file");
             return list;
+        }
+
+        static string SanitizeField(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            return s.Replace("|", "").Replace("\r", "").Replace("\n", "").Trim();
         }
 
         public static void Save(List<HostEntry> list)
@@ -76,15 +102,26 @@ namespace NewLanVncViewer
 
         static void SaveCore(List<HostEntry> list)
         {
+            string path = FilePath;
+            string tmp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
             try
             {
                 List<string> lines = new List<string>();
                 foreach (HostEntry e in list)
-                    lines.Add(Encode(e.Name) + "|" + e.Address + "|" + Encode(e.Password) +
+                {
+                    string addr = SanitizeField(e.Address);
+                    if (addr.Length == 0) continue;
+                    lines.Add(Encode(e.Name) + "|" + addr + "|" + Encode(e.Password) +
                         "|" + e.LastConnected + "|" + (e.Plain ? "1" : "0"));
-                File.WriteAllLines(FilePath, lines.ToArray(), new UTF8Encoding(false));
+                }
+                File.WriteAllLines(tmp, lines.ToArray(), new UTF8Encoding(false));
+                if (File.Exists(path)) File.Replace(tmp, path, null);
+                else File.Move(tmp, path);
             }
-            catch (Exception) { }
+            catch (Exception)
+            {
+                try { if (File.Exists(tmp)) File.Delete(tmp); } catch (Exception) { }
+            }
         }
 
         /// <summary>
@@ -96,7 +133,9 @@ namespace NewLanVncViewer
             if (change == null) return;
             lock (Lk)
             {
-                List<HostEntry> list = LoadCore();
+                bool ok;
+                List<HostEntry> list = LoadCore(out ok);
+                if (!ok) return;
                 change(list);
                 SaveCore(list);
             }

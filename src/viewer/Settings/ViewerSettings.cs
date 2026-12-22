@@ -39,7 +39,7 @@ namespace NewLanVncViewer
                     {
                         int i = line.IndexOf('=');
                         if (i <= 0) continue;
-                        if (line.Substring(0, i).Trim() != key) continue;
+                        if (!string.Equals(line.Substring(0, i).Trim(), key, StringComparison.OrdinalIgnoreCase)) continue;
                         string v = line.Substring(i + 1).Trim().ToLowerInvariant();
                         if (v == "1" || v == "true" || v == "yes" || v == "on") return true;
                         if (v == "0" || v == "false" || v == "no" || v == "off") return false;
@@ -100,7 +100,7 @@ namespace NewLanVncViewer
                     {
                         int i = line.IndexOf('=');
                         if (i <= 0) continue;
-                        if (line.Substring(0, i).Trim() != key) continue;
+                        if (!string.Equals(line.Substring(0, i).Trim(), key, StringComparison.OrdinalIgnoreCase)) continue;
                         return line.Substring(i + 1).Trim();
                     }
                 }
@@ -115,9 +115,10 @@ namespace NewLanVncViewer
             if (SuppressWrites) return;
             lock (lk)
             {
+                string path = FilePath;
+                string tmp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
                 try
                 {
-                    string path = FilePath;
                     Directory.CreateDirectory(Path.GetDirectoryName(path));
                     List<string> lines = new List<string>();
                     bool replaced = false;
@@ -125,7 +126,8 @@ namespace NewLanVncViewer
                     {
                         foreach (string line in File.ReadAllLines(path, Encoding.UTF8))
                         {
-                            if (line.TrimStart().StartsWith(key + "=", StringComparison.OrdinalIgnoreCase))
+                            int i = line.IndexOf('=');
+                            if (i > 0 && string.Equals(line.Substring(0, i).Trim(), key, StringComparison.OrdinalIgnoreCase))
                             {
                                 if (!replaced) { lines.Add(key + "=" + value); replaced = true; }
                                 continue;
@@ -134,9 +136,14 @@ namespace NewLanVncViewer
                         }
                     }
                     if (!replaced) lines.Add(key + "=" + value);
-                    File.WriteAllLines(path, lines.ToArray(), new UTF8Encoding(false));
+                    File.WriteAllLines(tmp, lines.ToArray(), new UTF8Encoding(false));
+                    if (File.Exists(path)) File.Replace(tmp, path, null);
+                    else File.Move(tmp, path);
                 }
-                catch (Exception) { }
+                catch (Exception)
+                {
+                    try { if (File.Exists(tmp)) File.Delete(tmp); } catch (Exception) { }
+                }
             }
         }
 
@@ -186,96 +193,29 @@ namespace NewLanVncViewer
 
         public static int ReadFps()
         {
-            try
-            {
-                if (!File.Exists(FilePath)) return 0;
-                foreach (string line in File.ReadAllLines(FilePath, Encoding.UTF8))
-                {
-                    int i = line.IndexOf('=');
-                    if (i <= 0) continue;
-                    if (line.Substring(0, i).Trim() != FpsKey) continue;
-                    int v;
-                    if (!int.TryParse(line.Substring(i + 1).Trim(), out v)) return 0;
-                    return (v == 30 || v == 60) ? v : 0;
-                }
-            }
-            catch (Exception) { }
+            // VR-15: 统一复用带锁与对称键匹配的 ReadValue / WriteValue，且受 SuppressWrites 保护。
+            string s = ReadValue(FpsKey);
+            int v;
+            if (int.TryParse(s, out v) && (v == 30 || v == 60)) return v;
             return 0;
         }
 
         public static void WriteFps(int fps)
         {
-            try
-            {
-                string path = FilePath;
-                Directory.CreateDirectory(Path.GetDirectoryName(path));
-                List<string> lines = new List<string>();
-                bool replaced = false;
-                if (File.Exists(path))
-                {
-                    foreach (string line in File.ReadAllLines(path, Encoding.UTF8))
-                    {
-                        if (line.TrimStart().StartsWith(FpsKey + "=", StringComparison.OrdinalIgnoreCase))
-                        {
-                            if (!replaced) { lines.Add(FpsKey + "=" + fps); replaced = true; }
-                            continue;
-                        }
-                        if (line.Trim().Length > 0) lines.Add(line);
-                    }
-                }
-                if (!replaced) lines.Add(FpsKey + "=" + fps);
-                File.WriteAllLines(path, lines.ToArray(), new UTF8Encoding(false));
-            }
-            catch (Exception) { }
+            WriteValue(FpsKey, fps.ToString());
         }
 
         /// <summary>扩展屏“清晰优先”：停手约 400ms 就补无损 PNG；关闭则 1500ms。</summary>
         public static bool ReadExtendSharp()
         {
-            try
-            {
-                if (!File.Exists(FilePath)) return true;
-                foreach (string line in File.ReadAllLines(FilePath, Encoding.UTF8))
-                {
-                    int i = line.IndexOf('=');
-                    if (i <= 0) continue;
-                    if (line.Substring(0, i).Trim() != ExtendSharpKey) continue;
-                    return line.Substring(i + 1).Trim() != "0";
-                }
-            }
-            catch (Exception) { }
-            return true;
+            string s = ReadValue(ExtendSharpKey);
+            if (string.IsNullOrEmpty(s)) return true;
+            return s != "0";
         }
 
         public static void WriteExtendSharp(bool sharp)
         {
-            try
-            {
-                string path = FilePath;
-                Directory.CreateDirectory(Path.GetDirectoryName(path));
-                List<string> lines = new List<string>();
-                bool replaced = false;
-                if (File.Exists(path))
-                {
-                    foreach (string line in File.ReadAllLines(path, Encoding.UTF8))
-                    {
-                        if (line.TrimStart().StartsWith(ExtendSharpKey + "=",
-                            StringComparison.OrdinalIgnoreCase))
-                        {
-                            if (!replaced)
-                            {
-                                lines.Add(ExtendSharpKey + "=" + (sharp ? "1" : "0"));
-                                replaced = true;
-                            }
-                            continue;
-                        }
-                        if (line.Trim().Length > 0) lines.Add(line);
-                    }
-                }
-                if (!replaced) lines.Add(ExtendSharpKey + "=" + (sharp ? "1" : "0"));
-                File.WriteAllLines(path, lines.ToArray(), new UTF8Encoding(false));
-            }
-            catch (Exception) { }
+            WriteValue(ExtendSharpKey, sharp ? "1" : "0");
         }
     }
 }

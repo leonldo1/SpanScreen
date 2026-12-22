@@ -15,6 +15,7 @@
 debug.log
 tmp_*
 *.user
+src/app/NewLanVNC/
 docs/使用说明/build/captures/
 docs/使用说明/build/preview/
 
@@ -26,6 +27,7 @@ docs/使用说明/build/preview/
 *.lib
 *.exp
 *.bak
+*.old.*
 *.sysdpi.bak
 
 # Native probe products (keep required vendor DLL/EXE)

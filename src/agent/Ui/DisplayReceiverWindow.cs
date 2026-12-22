@@ -80,8 +80,10 @@ namespace NewLanVnc
         [DllImport("kernel32.dll", SetLastError = true)]
         static extern uint SetThreadExecutionState(uint flags);
 
+        readonly byte[] videoAuthToken;
+
         public DisplayReceiverWindow(string host, int port, string password,
-            int rx, int ry, int rw, int rh, bool video, int codec, bool ack)
+            int rx, int ry, int rw, int rh, bool video, int codec, bool ack, byte[] authToken = null)
         {
             this.host = host;
             this.port = port;
@@ -93,6 +95,7 @@ namespace NewLanVnc
             this.videoMode = video;
             this.videoCodec = codec;
             this.videoAck = ack;
+            this.videoAuthToken = authToken;
 
             Title = "SpanScreen 扩展屏";
             WindowStyle = WindowStyle.None;
@@ -247,6 +250,13 @@ namespace NewLanVnc
             catch (Exception) { WindowState = WindowState.Maximized; }
         }
 
+        /// <summary>DN-12: 监听系统 DPI 实时变更并重排接收窗边界，避免修改缩放后画面错位。</summary>
+        protected override void OnDpiChanged(DpiScale oldDpi, DpiScale newDpi)
+        {
+            base.OnDpiChanged(oldDpi, newDpi);
+            ApplyBounds();
+        }
+
         void ConnectWorker()
         {
             if (videoMode) { VideoWorker(); return; }
@@ -255,6 +265,7 @@ namespace NewLanVnc
             {
                 c = new DisplayRfbClient(host, port, password);
                 c.Plain = true;
+                c.LocalHandshakeToken = videoAuthToken;
                 // 接收端区域固定、不中途改分辨率，适合 1 帧请求流水线；
                 // 普通查看器保持关闭，避免 DesktopSize/切区域顺序问题。
                 c.PipelineEnabled = true;
@@ -283,6 +294,7 @@ namespace NewLanVnc
         {
             System.Net.Sockets.TcpClient tcp = null;
             bool decoder = false;
+            NativeMediaLock.Slot decSlot = null;
             byte[] h264Buf = null;
             int h264Frames = 0, stillFrames = 0;
             try
@@ -292,14 +304,26 @@ namespace NewLanVnc
                 tcp.Connect(System.Net.IPAddress.Loopback, port);
                 videoTcp = tcp;
                 System.Net.Sockets.NetworkStream ns = tcp.GetStream();
+                // P2-38: 先出示一次性随机 32 字节握手令牌，防止本地低权进程抢连
+                if (videoAuthToken != null && videoAuthToken.Length > 0)
+                {
+                    ns.Write(videoAuthToken, 0, videoAuthToken.Length);
+                    ns.Flush();
+                }
                 if (videoCodec == 2)
                 {
-                    if (!NativeDecoder.Ensure()) throw new Exception("H.264 解码组件释放失败");
-                    int dr = DisplayVideoDecoder.Start(rw, rh);
-                    Log.Info("display video h264 decoder start rc=" + dr + " " + rw + "x" + rh +
-                        " ack=" + videoAck);
-                    if (dr != 0) throw new Exception("H.264 解码器启动失败 rc=" + dr);
-                    decoder = true;
+                    string busy;
+                    decSlot = NativeMediaLock.TryAcquireDecoder("扩展屏接收", out busy);
+                    if (decSlot == null) throw new Exception("H.264 解码器正被「" + busy + "」占用");
+                    lock (NativeMediaLock.DecoderCallLock)
+                    {
+                        if (!NativeDecoder.Ensure()) throw new Exception("H.264 解码组件释放失败");
+                        int dr = DisplayVideoDecoder.Start(rw, rh);
+                        Log.Info("display video h264 decoder start rc=" + dr + " " + rw + "x" + rh +
+                            " ack=" + videoAck);
+                        if (dr != 0) throw new Exception("H.264 解码器启动失败 rc=" + dr);
+                        decoder = true;
+                    }
                 }
                 byte[] hdr = new byte[24];
                 while (!disposed)
@@ -338,16 +362,23 @@ namespace NewLanVnc
                         stillChunkBuf = null;
                         stillChunkTotal = 0;
                         stillChunkGot = 0;
-                        BitmapImage still = DecodeImage(data);
-                        if (stillFrames++ == 0)
-                            Log.Info("display video first png still " + fw + "x" + fh +
-                                " bytes=" + len);
-                        Dispatcher.Invoke((Action)delegate
+                        // DN-13: 单张补清 PNG 损坏只跳过并回 ACK，绝不杀死整场扩展屏会话
+                        BitmapImage still = null;
+                        try { still = DecodeImage(data); }
+                        catch (Exception ex) { Log.Info("display video still png decode skip: " + ex.Message); }
+                        if (still != null)
                         {
-                            if (disposed) return;
-                            image.Source = still;
-                            if (videoAck) Ack(ns);
-                        });
+                            if (stillFrames++ == 0)
+                                Log.Info("display video first png still " + fw + "x" + fh +
+                                    " bytes=" + len);
+                            Dispatcher.Invoke((Action)delegate
+                            {
+                                if (disposed) return;
+                                image.Source = still;
+                                if (videoAck) Ack(ns);
+                            });
+                        }
+                        else if (videoAck) Ack(ns);
                         continue;
                     }
                     if ((flags & 2) != 0)
@@ -358,13 +389,21 @@ namespace NewLanVnc
                         stillChunkTotal = 0;
                         stillChunkGot = 0;
                         if (!decoder) throw new Exception("收到 H.264 帧但解码器未启动");
-                        // QSV 会把 1080 行补到 1088；多留 32 行，显示时再裁回 fw×fh。
-                        int need = fw * (fh + 32) * 4;
-                        if (need > 0 && (h264Buf == null || h264Buf.Length < need))
+                        if (fw < 64 || fw > 8192 || fh < 64 || fh > 8192)
+                            throw new Exception("H.264 帧尺寸异常: " + fw + "x" + fh);
+                        // QSV 会把 1080 行补到 1088；多留 32 行，显示时再裁回 fw×fh（使用 long 防溢出）。
+                        long needLong = (long)fw * ((long)fh + 32L) * 4L;
+                        if (needLong <= 0 || needLong > 256L * 1024L * 1024L)
+                            throw new Exception("H.264 输出缓冲区超限");
+                        int need = (int)needLong;
+                        if (h264Buf == null || h264Buf.Length < need)
                             h264Buf = new byte[need];
-                        int ol, ow, oh;
-                        int dr = DisplayVideoDecoder.Frame(data, len, h264Buf,
-                            h264Buf == null ? 0 : h264Buf.Length, out ol, out ow, out oh);
+                        int ol, ow, oh, dr;
+                        lock (NativeMediaLock.DecoderCallLock)
+                        {
+                            dr = DisplayVideoDecoder.Frame(data, len, h264Buf,
+                                h264Buf == null ? 0 : h264Buf.Length, out ol, out ow, out oh);
+                        }
                         if (dr == 1) { if (videoAck) Ack(ns); continue; }
                         if (dr != 0) throw new Exception("H.264 解码失败 rc=" + dr +
                             " " + ow + "x" + oh + " cap=" + (h264Buf == null ? 0 : h264Buf.Length));
@@ -413,7 +452,14 @@ namespace NewLanVnc
             }
             finally
             {
-                if (decoder) DisplayVideoDecoder.Stop();
+                if (decoder)
+                {
+                    lock (NativeMediaLock.DecoderCallLock)
+                    {
+                        try { DisplayVideoDecoder.Stop(); } catch (Exception) { }
+                    }
+                }
+                if (decSlot != null) { try { decSlot.Dispose(); } catch (Exception) { } }
                 if (tcp != null) { try { tcp.Close(); } catch (Exception) { } }
             }
         }
@@ -575,7 +621,9 @@ namespace NewLanVnc
             stillChunkBuf = null;
             stillChunkTotal = 0;
             stillChunkGot = 0;
-            BitmapImage still = DecodeImage(png);
+            BitmapImage still = null;
+            try { still = DecodeImage(png); }
+            catch (Exception ex) { Log.Info("display video chunked png decode skip: " + ex.Message); return; }
             if (stillChunkFrames++ == 0)
                 Log.Info("display video first chunked png " + fw + "x" + fh +
                     " bytes=" + total);
@@ -606,7 +654,7 @@ namespace NewLanVnc
             int hotspotX = old == null ? 0 : old.HotspotX;
             int hotspotY = old == null ? 0 : old.HotspotY;
             int version = old == null ? 0 : old.ShapeVersion;
-            if (kind == 1 && sw > 0 && sh > 0 && sw <= 256 && sh <= 256 &&
+            if (kind == 1 && sw > 0 && sh > 0 && sw <= 512 && sh <= 512 &&
                 len >= 32 + sw * sh * 4)
             {
                 if (videoCursorShapes++ == 0)

@@ -52,19 +52,36 @@ namespace NewLanVncViewer
 
         static int FindOffset(string s, string key)
         {
-            int i = s.IndexOf(key, StringComparison.OrdinalIgnoreCase);
+            // AG-20: 只在 CF_HTML 头部区段（正文 '<' 之前且上限 2KB）按行首匹配，并用 long 累加防 int 溢出。
+            int headerEnd = Math.Min(s.Length, 2048);
+            int htmlPos = s.IndexOf('<', 0, headerEnd);
+            if (htmlPos >= 0) headerEnd = htmlPos;
+            int search = 0;
+            int i = -1;
+            while (search < headerEnd)
+            {
+                int idx = s.IndexOf(key, search, headerEnd - search, StringComparison.OrdinalIgnoreCase);
+                if (idx < 0) return -1;
+                if (idx == 0 || s[idx - 1] == '\n' || s[idx - 1] == '\r')
+                {
+                    i = idx;
+                    break;
+                }
+                search = idx + 1;
+            }
             if (i < 0) return -1;
             i += key.Length;
-            while (i < s.Length && (s[i] == ' ' || s[i] == '\t')) i++;
-            int value = 0;
+            while (i < headerEnd && (s[i] == ' ' || s[i] == '\t')) i++;
+            long value = 0;
             bool any = false;
-            while (i < s.Length && s[i] >= '0' && s[i] <= '9')
+            while (i < headerEnd && s[i] >= '0' && s[i] <= '9')
             {
                 value = value * 10 + (s[i] - '0');
+                if (value > 64L * 1024 * 1024) return -1;
                 i++;
                 any = true;
             }
-            return any ? value : -1;
+            return any ? (int)value : -1;
         }
     }
 }

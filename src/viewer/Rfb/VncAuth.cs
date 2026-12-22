@@ -12,15 +12,10 @@ namespace NewLanVncViewer
             byte[] pw = Encoding.ASCII.GetBytes(password ?? "");
             for (int i = 0; i < 8 && i < pw.Length; i++) key[i] = pw[i];
             for (int i = 0; i < 8; i++) key[i] = ReverseBits(key[i]);
-
-            using (DES des = DES.Create())
-            {
-                des.Key = key;
-                des.Mode = CipherMode.ECB;
-                des.Padding = PaddingMode.None;
-                using (ICryptoTransform enc = des.CreateEncryptor())
-                    return enc.TransformFinalBlock(challenge, 0, 16);
-            }
+            // VR-11: 使用纯 C# DES ECB 实现，不再因空口令/合法弱密钥口令抛 CryptographicException。
+            byte[] blk = new byte[16];
+            Buffer.BlockCopy(challenge, 0, blk, 0, 16);
+            return VncCrypto.DesEcb(key, blk, true);
         }
 
         static byte ReverseBits(byte b)

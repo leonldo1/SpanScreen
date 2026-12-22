@@ -116,32 +116,39 @@ namespace NewLanVncViewer
         public void SendFiles(string[] names, byte[][] contents)
         {
             if (names == null || contents == null) return;
-            int count = Math.Min(names.Length, contents.Length);
-            if (count <= 0) return;
-            // 目录项的 contents 是 null（size=0），但名字和长度头照样要占空间。
-            // 之前这里 continue 跳过，total 少算，下面的写入循环就会数组越界，
-            // 又被上层空 catch 吞掉——表现就是"复制文件夹后粘贴没有任何反应"。
-            int total = 2;
-            for (int i = 0; i < count; i++)
+            int rawCount = Math.Min(names.Length, contents.Length);
+            if (rawCount <= 0) return;
+            // VR-13: 校验条目数 <= ushort.MaxValue 且每个 UTF-8 名称字节长度 <= ushort.MaxValue，防截断损坏帧。
+            System.Collections.Generic.List<byte[]> encNames = new System.Collections.Generic.List<byte[]>();
+            System.Collections.Generic.List<byte[]> encContents = new System.Collections.Generic.List<byte[]>();
+            long total = 2;
+            long maxTotal = (long)MaxFileBytes + 1024L * 1024;
+            for (int i = 0; i < rawCount && encNames.Count < ushort.MaxValue; i++)
             {
+                byte[] n = Encoding.UTF8.GetBytes(names[i] ?? "");
+                if (n.Length == 0 || n.Length > ushort.MaxValue) continue;
                 int len = contents[i] == null ? 0 : contents[i].Length;
-                total += 2 + Encoding.UTF8.GetByteCount(names[i] ?? "") + 8 + len;
+                long entryBytes = 2L + n.Length + 8L + len;
+                if (total + entryBytes > maxTotal) break;
+                total += entryBytes;
+                encNames.Add(n);
+                encContents.Add(contents[i]);
             }
-            if (total <= 2) return;
-            if (total > MaxFileBytes + 1024 * 1024) return;
-            byte[] data = new byte[total];
+            if (encNames.Count == 0) return;
+            byte[] data = new byte[(int)total];
             int p = 0;
+            int count = encNames.Count;
             data[p++] = (byte)(count >> 8);
             data[p++] = (byte)count;
             for (int i = 0; i < count; i++)
             {
-                byte[] n = Encoding.UTF8.GetBytes(names[i] ?? "");
+                byte[] n = encNames[i];
                 data[p++] = (byte)(n.Length >> 8);
                 data[p++] = (byte)n.Length;
                 n.CopyTo(data, p); p += n.Length;
-                long size = contents[i] == null ? 0 : contents[i].Length;
+                long size = encContents[i] == null ? 0 : encContents[i].Length;
                 for (int k = 0; k < 8; k++) data[p++] = (byte)(size >> (56 - k * 8));
-                if (size > 0) { Buffer.BlockCopy(contents[i], 0, data, p, (int)size); p += (int)size; }
+                if (size > 0) { Buffer.BlockCopy(encContents[i], 0, data, p, (int)size); p += (int)size; }
             }
             SendFrame(5, data);
         }
@@ -213,7 +220,8 @@ namespace NewLanVncViewer
                                 long size = 0;
                                 for (int k = 0; k < 8; k++) size = (size << 8) | data[p + k];
                                 p += 8;
-                                if (size < 0 || p + size > data.Length) break;
+                                // VR-13: 用减法比较避免 p + size 64位有符号整数溢出。
+                                if (size < 0 || size > data.Length - p) break;
                                 byte[] content = new byte[size];
                                 if (size > 0) Buffer.BlockCopy(data, p, content, 0, (int)size);
                                 p += (int)size;

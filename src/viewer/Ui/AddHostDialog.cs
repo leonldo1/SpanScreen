@@ -131,15 +131,58 @@ namespace NewLanVncViewer
             port = 16000;
             string a = (addressBox.Text ?? "").Trim();
             if (a.Length == 0) return false;
-            int colon = a.LastIndexOf(':');
-            if (colon > 0)
+            if (a.IndexOf('|') >= 0 || a.IndexOf('\r') >= 0 || a.IndexOf('\n') >= 0 || a.IndexOf(' ') >= 0)
+                return false;
+            // UI-07: 支持 [IPv6]:port、[IPv6]、裸 IPv6 与 host[:port]。
+            if (a.StartsWith("[", StringComparison.Ordinal))
             {
-                if (!int.TryParse(a.Substring(colon + 1), out port)) return false;
-                host = a.Substring(0, colon);
+                int close = a.IndexOf(']');
+                if (close <= 1) return false;
+                host = a.Substring(1, close - 1);
+                if (close + 1 < a.Length)
+                {
+                    if (a[close + 1] != ':') return false;
+                    if (!int.TryParse(a.Substring(close + 2), out port)) return false;
+                }
+                IPAddress ip6;
+                if (host.IndexOf(':') >= 0 && (!IPAddress.TryParse(host, out ip6) ||
+                    ip6.AddressFamily != System.Net.Sockets.AddressFamily.InterNetworkV6))
+                    return false;
+                return host.Length > 0 && port > 0 && port <= 65535;
             }
+            int firstColon = a.IndexOf(':');
+            int lastColon = a.LastIndexOf(':');
+            if (firstColon >= 0 && firstColon != lastColon)
+            {
+                IPAddress ip6;
+                if (!IPAddress.TryParse(a, out ip6) ||
+                    ip6.AddressFamily != System.Net.Sockets.AddressFamily.InterNetworkV6)
+                    return false;
+                host = a;
+                return true;
+            }
+            if (lastColon > 0)
+            {
+                if (!int.TryParse(a.Substring(lastColon + 1), out port)) return false;
+                host = a.Substring(0, lastColon);
+            }
+            else if (lastColon == 0) return false;
             else host = a;
             if (port <= 0 || port > 65535) return false;
             return host.Length > 0;
+        }
+
+        static string FormatHostPort(string host, int port)
+        {
+            if (host != null && host.IndexOf(':') >= 0 && !host.StartsWith("[", StringComparison.Ordinal))
+                return "[" + host + "]:" + port;
+            return host + ":" + port;
+        }
+
+        static string SanitizeField(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            return s.Replace("|", "").Replace("\r", "").Replace("\n", "").Trim();
         }
 
         void RunProbe()
@@ -222,9 +265,9 @@ namespace NewLanVncViewer
                 return;
             }
             HostEntry e = new HostEntry();
-            e.Address = host + ":" + port;
+            e.Address = FormatHostPort(host, port);
             e.Password = passwordBox.Password ?? "";
-            e.Name = (nameBox.Text ?? "").Trim();
+            e.Name = SanitizeField(nameBox.Text);
             Result = e;
             DialogResult = true;
         }

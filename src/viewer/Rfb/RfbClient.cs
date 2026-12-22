@@ -57,6 +57,8 @@ namespace NewLanVncViewer
         public event Action<int, int> DesktopSizeChanged;
         public event Action<string> ClipboardReceived;
         public event Action<string> Disconnected;
+        volatile string lastFailReason;
+        public string LastFailReason { get { return lastFailReason; } }
         public event Action<string> Status;
         public event Action CursorChanged;
         /// <summary>远端主机鼠标位置（PointerPos -232），坐标为整块桌面，不是裁剪区域。</summary>
@@ -94,6 +96,8 @@ namespace NewLanVncViewer
         readonly string password;
         /// <summary>标准明文 VNC（用于 RealVNC Server 配成 VNC Password 的场景）；默认走 TLS。</summary>
         public bool Plain { get; set; }
+        /// <summary>P2-38: 扩展屏本地回环中继的一次性 32 字节握手令牌（仅 Plain 本地回环使用）。</summary>
+        public byte[] LocalHandshakeToken { get; set; }
         /// <summary>
         /// 1 帧请求流水线：只给固定区域、不会中途改分辨率的接收端启用。
         /// 普通查看器保持关闭，避免 DesktopSize/切区域时的请求顺序问题。
@@ -126,6 +130,7 @@ namespace NewLanVncViewer
         internal ZlibDecoder Zlib;
         readonly TightDecoder Tight = new TightDecoder();
         readonly object pointerLock = new object();
+        readonly object viewLk = new object();
         readonly AutoResetEvent pointerEvent = new AutoResetEvent(false);
         Thread pointerThread;
         byte pointerMask;
@@ -163,10 +168,18 @@ namespace NewLanVncViewer
                     plainTcp.NoDelay = true;
                     plainTcp.ReceiveTimeout = 15000;
                     IAsyncResult ar = plainTcp.BeginConnect(Host, Port, null, null);
-                    if (!ar.AsyncWaitHandle.WaitOne(5000) || !plainTcp.Connected)
+                    if (!ar.AsyncWaitHandle.WaitOne(5000))
                         throw new Exception("连接超时：" + Host + ":" + Port);
+                    // VR-07: 先 EndConnect 保留原始 SocketException（如 ECONNREFUSED），不误报超时。
                     plainTcp.EndConnect(ar);
+                    if (!plainTcp.Connected)
+                        throw new Exception("连接失败：" + Host + ":" + Port);
                     stream = plainTcp.GetStream();
+                    if (LocalHandshakeToken != null && LocalHandshakeToken.Length > 0)
+                    {
+                        stream.Write(LocalHandshakeToken, 0, LocalHandshakeToken.Length);
+                        stream.Flush();
+                    }
                     TlsFingerprint = "";
                     TlsFirstUse = false;
                 }
@@ -177,15 +190,13 @@ namespace NewLanVncViewer
                     TlsFingerprint = tls.Fingerprint;
                     TlsFirstUse = tls.FirstUse;
 
-                    // 首次连接：默认静默记录指纹（TOFU），不再弹核对窗。
-                    // 只保留"调用方显式挂了 FirstUseConfirm 就按它判断"的能力，供无头自检用；
-                    // 指纹变化（Mismatch）仍然在 TLS 回调里直接拒绝，防中途换证书。
+                    // 首次连接：若挂了 FirstUseConfirm 回调则先核对指纹再发密码；
+                    // VR-05: 真正落盘 CertPinStore.Trust 延后到 VNC 密码认证通过后执行。
                     if (TlsFirstUse)
                     {
                         Func<string, string, bool> confirm = FirstUseConfirm;
                         if (confirm != null && !confirm(Host + ":" + Port, TlsFingerprint))
                             throw new CertNotTrustedException("已取消：未信任该被控端证书");
-                        CertPinStore.Trust(Host, Port, TlsFingerprint);
                     }
                 }
 
@@ -229,6 +240,9 @@ namespace NewLanVncViewer
                 WriteDirect(VncAuth.Response(password, challenge));
                 uint result = ReadU32();
                 if (result != 0) throw new Exception("密码错误");
+                // VR-05: VNC 密码认证成功后再持久化首次 TOFU 指纹，防止未认证/错误密码连接污染 known_hosts。
+                if (TlsFirstUse && !Plain && !string.IsNullOrEmpty(TlsFingerprint))
+                    CertPinStore.Trust(Host, Port, TlsFingerprint);
 
                 WriteDirect(new byte[] { 1 }); // shared
                 Width = ReadU16();
@@ -268,6 +282,13 @@ namespace NewLanVncViewer
 
                 WriteDirect(BuildSetPixelFormat());
                 WriteDirect(BuildSetEncodings());
+
+                // VR-07: 明文兼容模式握手完成后恢复无限读超时，避免最小化暂停或静态桌面满 15s 误断。
+                if (plainTcp != null)
+                {
+                    try { plainTcp.ReceiveTimeout = 0; } catch (Exception) { }
+                    try { stream.ReadTimeout = Timeout.Infinite; } catch (Exception) { }
+                }
 
                 sendQueue = new BlockingCollection<byte[]>(512);
                 writer = new Thread(WriterLoop);
@@ -392,6 +413,7 @@ namespace NewLanVncViewer
         void Fail(string message)
         {
             if (Interlocked.Exchange(ref failFlag, 1) != 0) return;
+            lastFailReason = message;
             connected = false;
             Log.Write("rfb fail: " + message);
             try { if (stream != null) stream.Close(); } catch (Exception) { }
@@ -417,6 +439,10 @@ namespace NewLanVncViewer
             bool sizeChanged = false;
             long pixelArea = 0;
             long pixelsAfterResize = 0;
+            // P2-14 + R3-03-1: 以整帧总像素面积（maxFramePixels）和总解压预算（192MB/96MB）为主防放大约束，
+            // 墙钟放宽至 20s 兜底，避免把合法 7680x3000 高熵首屏的网络读入与解压耗时误杀断连。
+            long zrleFrameBudget = IntPtr.Size >= 8 ? (192L * 1024 * 1024) : (96L * 1024 * 1024);
+            long maxFramePixels = Math.Max(16000000L, (long)Width * Height * 8L);
             Framebuffer.BeginFrame();
 
             for (int i = 0; i < rects; i++)
@@ -429,6 +455,10 @@ namespace NewLanVncViewer
                 if (encoding >= 0 && w > 0 && h > 0)
                 {
                     pixelArea += (long)w * h;
+                    if (pixelArea > maxFramePixels)
+                        throw new IOException("单帧像素更新总量超出安全上限");
+                    if (decodeWatch.ElapsedMilliseconds > 20000)
+                        throw new IOException("单帧解码耗时超出安全上限");
                     if (sizeChanged) pixelsAfterResize += (long)w * h;
                 }
 
@@ -469,33 +499,37 @@ namespace NewLanVncViewer
                     case 16:
                         CheckRect(x, y, w, h);
                         ZrleRects++;
-                        Zrle.Decode(this, Framebuffer, x, y, w, h);
+                        Zrle.Decode(this, Framebuffer, x, y, w, h, ref zrleFrameBudget, decodeWatch);
                         break;
                     case -223:
                         ValidateDesktopSize(w, h);
+                        maxFramePixels = Math.Max(maxFramePixels, (long)w * h * 8L);
                         // 锁屏/安全桌面切换时，引擎 DXGI 失效会发一个“尺寸没变”的 -223。
                         // 宽高没变就不能触发 ViewerWindow 的输入阻断；只请求一次全量刷新。
                         if (w != Width || h != Height)
                         {
-                            bool wasFull = ViewW <= 0 ||
-                                (ViewX == 0 && ViewY == 0 && ViewW == Width && ViewH == Height);
-                            Framebuffer.Resize(w, h);
-                            Width = w;
-                            Height = h;
-                            if (wasFull)
+                            lock (viewLk)
                             {
-                                ViewX = 0;
-                                ViewY = 0;
-                                ViewW = w;
-                                ViewH = h;
-                            }
-                            else
-                            {
-                                // 副屏只读区域按新桌面夹紧；虚拟屏被关掉时也不会请求到桌面外。
-                                if (ViewW > w) ViewW = w;
-                                if (ViewH > h) ViewH = h;
-                                if (ViewX + ViewW > w) ViewX = Math.Max(0, w - ViewW);
-                                if (ViewY + ViewH > h) ViewY = Math.Max(0, h - ViewH);
+                                bool wasFull = ViewW <= 0 ||
+                                    (ViewX == 0 && ViewY == 0 && ViewW == Width && ViewH == Height);
+                                Framebuffer.Resize(w, h);
+                                Width = w;
+                                Height = h;
+                                if (wasFull)
+                                {
+                                    ViewX = 0;
+                                    ViewY = 0;
+                                    ViewW = w;
+                                    ViewH = h;
+                                }
+                                else
+                                {
+                                    // 副屏只读区域按新桌面夹紧；虚拟屏被关掉时也不会请求到桌面外。
+                                    if (ViewW > w) ViewW = w;
+                                    if (ViewH > h) ViewH = h;
+                                    if (ViewX + ViewW > w) ViewX = Math.Max(0, w - ViewW);
+                                    if (ViewY + ViewH > h) ViewY = Math.Max(0, h - ViewH);
+                                }
                             }
                             Interlocked.Increment(ref sizeSeq);
                             sizePixelsPending = true;
@@ -538,37 +572,21 @@ namespace NewLanVncViewer
                                     if (opaque) maskOpaque++;
                                 }
                             }
-                            // TightVNC 的 XOR/color 光标可能出现整张 mask=0、但 RGB 仍有形状
-                            // （I 字光标、部分主题光标）；全部按透明处理会让光标彻底隐身。
-                            // 仅当整张 cursor 没有任何 mask 位时才用 RGB 兜底，避免普通光标出黑框。
-                            if (maskOpaque == 0)
+                            if (!NormalizeCursorBgra(bgra, w, h, maskOpaque))
                             {
-                                int colorPixels = 0;
-                                for (int pi = 0; pi < w * h; pi++)
-                                {
-                                    int off = pi * 4;
-                                    if ((bgra[off] | bgra[off + 1] | bgra[off + 2]) != 0)
-                                    {
-                                        bgra[off + 3] = 255;
-                                        colorPixels++;
-                                    }
-                                }
-                                if (colorPixels == 0)
-                                {
-                                    // 没有任何可画像素：回退本地系统光标，绝不隐身。
-                                    Cursor = null;
-                                    Action none = CursorChanged;
-                                    if (none != null) none();
-                                    Log.Write("cursor all-transparent, fallback local");
-                                    break;
-                                }
-                                Log.Write("cursor mask=0, synthesized from rgb=" + colorPixels);
+                                // 没有任何可画像素：回退本地系统光标，绝不隐身。
+                                Cursor = null;
+                                Action none = CursorChanged;
+                                if (none != null) none();
+                                Log.Write("cursor all-transparent, fallback local");
+                                break;
                             }
                             Cursor = new CursorInfo();
                             Cursor.Width = w;
                             Cursor.Height = h;
-                            Cursor.HotspotX = x;
-                            Cursor.HotspotY = y;
+                            // VR-16: 夹紧越界 HotspotX/Y，避免软光标偏出裁剪区隐身。
+                            Cursor.HotspotX = Math.Max(0, Math.Min(x, w - 1));
+                            Cursor.HotspotY = Math.Max(0, Math.Min(y, h - 1));
                             Cursor.Bgra = bgra;
                             Log.Write("cursor " + w + "x" + h + " hotspot=" + x + "," + y);
                             Action hnd = CursorChanged;
@@ -645,27 +663,36 @@ namespace NewLanVncViewer
             Action f = FrameUpdated;
             if (f != null) f();
 
-            // 非流水线模式照旧在帧尾补请求；流水线模式已在帧头发过，不能重发。
-            if (!pipelined && connected && !paused)
+            // VR-06: 收到 DesktopSize 尺寸变化后，无视 pipelined 立即按新尺寸补发全量请求（incremental=false），
+            // 否则帧头按旧宽高预发的请求永远覆盖不到新扩展出的右侧/下侧屏幕区域。
+            if (sizeChanged && connected && !paused)
+            {
+                Enqueue(BuildUpdateRequest(false));
+            }
+            else if (!pipelined && connected && !paused)
+            {
                 Enqueue(BuildUpdateRequest(true));
+            }
         }
 
         /// <summary>
-        /// 桌面尺寸/内存预算：单边 ≤ 8192（8K 宽 7680 可过）、总像素 ≤ 1700 万
-        /// （双 4K 并排 7680×2160 ≈ 1660 万），三份缓冲合计约 200MB。
-        /// 超出时给明确提示，而不是让进程 OOM。
+        /// 桌面尺寸/内存预算：
+        /// - 64 位进程：单边 ≤ 16384、总像素 ≤ 3600 万（兼容三屏 4K / 双 4K+笔记本屏如 8160×2160 ≈ 1762 万）；
+        /// - 32 位进程：单边 ≤ 8192、总像素 ≤ 1700 万，防止 2GB 地址空间 OOM。
         /// </summary>
-        const int MaxDesktopSide = 8192;
-        const long MaxDesktopPixels = 17L * 1000 * 1000;
+        static int MaxDesktopSide { get { return IntPtr.Size >= 8 ? 16384 : 8192; } }
+        static long MaxDesktopPixels { get { return IntPtr.Size >= 8 ? 36L * 1000 * 1000 : 17L * 1000 * 1000; } }
 
         static void ValidateDesktopSize(int w, int h)
         {
             if (w <= 0 || h <= 0)
                 throw new Exception("服务端发送了无效的桌面尺寸：" + w + "x" + h);
-            if (w > MaxDesktopSide || h > MaxDesktopSide || (long)w * h > MaxDesktopPixels)
+            int maxSide = MaxDesktopSide;
+            long maxPx = MaxDesktopPixels;
+            if (w > maxSide || h > maxSide || (long)w * h > maxPx)
                 throw new Exception(string.Format(
                     "远端桌面过大（{0}x{1}），超出支持范围（单边 ≤ {2}，总像素 ≤ {3} 万）",
-                    w, h, MaxDesktopSide, MaxDesktopPixels / 10000));
+                    w, h, maxSide, maxPx / 10000));
         }
 
         void CheckRect(int x, int y, int w, int h)
@@ -689,8 +716,9 @@ namespace NewLanVncViewer
             ReadByte();
             ReadByte();
             int len = (int)ReadU32();
-            if (len <= 0) return;
-            if (len > 16 * 1024 * 1024) throw new Exception("剪贴板内容超出限制");
+            // VR-02: 仅 len == 0 合法返回；负值（无符号高位溢出）或超限必须抛异常而非早退导致 RFB 失步。
+            if (len == 0) return;
+            if (len < 0 || len > 16 * 1024 * 1024) throw new IOException("剪贴板内容长度无效");
             byte[] data = new byte[len];
             ReadExact(data, 0, len);
             string text = Encoding.GetEncoding(28591).GetString(data);
@@ -931,9 +959,12 @@ namespace NewLanVncViewer
             //   quality=high|medium|low 会强制启用 Tight 并附带 -32..-23 的质量级别。
             // 按主机记忆：总部无损、产线可能记住中画质，换机器不用每次手动切。
             // 键格式必须与 ViewerWindow 写入时一致（host:port）。
+            string hostKey = (Host != null && Host.IndexOf(':') >= 0 && !Host.StartsWith("[", StringComparison.Ordinal))
+                ? ("[" + Host + "]:" + Port)
+                : (Host + ":" + Port);
             int quality = qualityOverride != int.MinValue
                 ? qualityOverride
-                : ViewerSettings.JpegQualityLevelFor(Host + ":" + Port);   // -1 = 无损
+                : ViewerSettings.JpegQualityLevelFor(hostKey);   // -1 = 无损
             bool tight = ViewerSettings.TightEnabled || quality >= 0;
             int level = ViewerSettings.CompressLevel;                            // 0..9，默认 1
             if (tight)
@@ -989,26 +1020,29 @@ namespace NewLanVncViewer
         /// </summary>
         public void SetViewRect(int x, int y, int w, int h)
         {
-            if (Width <= 0 || Height <= 0) return;
-            if (w <= 0 || h <= 0)
+            lock (viewLk)
             {
-                x = 0;
-                y = 0;
-                w = Width;
-                h = Height;
-            }
-            if (x < 0) x = 0;
-            if (y < 0) y = 0;
-            if (x >= Width) x = Width - 1;
-            if (y >= Height) y = Height - 1;
-            if (w > Width - x) w = Width - x;
-            if (h > Height - y) h = Height - y;
-            if (w <= 0 || h <= 0) return;
+                if (Width <= 0 || Height <= 0) return;
+                if (w <= 0 || h <= 0)
+                {
+                    x = 0;
+                    y = 0;
+                    w = Width;
+                    h = Height;
+                }
+                if (x < 0) x = 0;
+                if (y < 0) y = 0;
+                if (x >= Width) x = Width - 1;
+                if (y >= Height) y = Height - 1;
+                if (w > Width - x) w = Width - x;
+                if (h > Height - y) h = Height - y;
+                if (w <= 0 || h <= 0) return;
 
-            ViewX = x;
-            ViewY = y;
-            ViewW = w;
-            ViewH = h;
+                ViewX = x;
+                ViewY = y;
+                ViewW = w;
+                ViewH = h;
+            }
             Log.Write(string.Format("view rect {0},{1} {2}x{3}", x, y, w, h));
             // 切换区域后本地旧像素/服务端旧请求都不再对应，主动要一次该区域的全量。
             if (connected) RequestFullRefresh();
@@ -1033,12 +1067,20 @@ namespace NewLanVncViewer
 
         byte[] BuildUpdateRequest(bool incremental)
         {
-            int x = ViewW > 0 ? ViewX : 0;
-            int y = ViewH > 0 ? ViewY : 0;
-            int w = ViewW > 0 ? ViewW : Width;
-            int h = ViewH > 0 ? ViewH : Height;
-            if (x + w > Width) w = Math.Max(1, Width - x);
-            if (y + h > Height) h = Math.Max(1, Height - y);
+            int x, y, w, h;
+            lock (viewLk)
+            {
+                int deskW = Width;
+                int deskH = Height;
+                x = ViewW > 0 ? ViewX : 0;
+                y = ViewH > 0 ? ViewY : 0;
+                w = ViewW > 0 ? ViewW : deskW;
+                h = ViewH > 0 ? ViewH : deskH;
+                if (x >= deskW) x = Math.Max(0, deskW - 1);
+                if (y >= deskH) y = Math.Max(0, deskH - 1);
+                if (x + w > deskW) w = Math.Max(1, deskW - x);
+                if (y + h > deskH) h = Math.Max(1, deskH - y);
+            }
             byte[] b = new byte[10];
             b[0] = 3;
             b[1] = (byte)(incremental ? 1 : 0);
@@ -1047,6 +1089,139 @@ namespace NewLanVncViewer
             PutU16(b, 6, (ushort)w);
             PutU16(b, 8, (ushort)h);
             return b;
+        }
+
+        /// <summary>
+        /// 规整远端 RichCursor 的 BGRA 像素：
+        /// 1) TightVNC 的 DXGI MASKED_COLOR / XOR 光标（如资源管理器地址栏的 I 型光标）
+        ///    常出现 mask 全 0、RGB 为纯白 0xFFFFFF（表示反色而非画白）；直接按白像素显示会在白底地址栏上全白隐身。
+        ///    这里将其转为深色主干 + 1px 白色描边，浅底/深底都清晰可辨。
+        /// 2) 含 mask 但全部不透明像素都是纯白（或纯黑）的单色光标也自动补高对比描边/转深色主干，
+        ///    正常自带黑白边框的箭头/手型/彩色光标保持原样不改动。
+        /// </summary>
+        internal static bool NormalizeCursorBgra(byte[] bgra, int w, int h, int maskOpaque)
+        {
+            if (bgra == null || w <= 0 || h <= 0 || bgra.Length < w * h * 4) return false;
+            int total = w * h;
+
+            if (maskOpaque == 0)
+            {
+                int colorPixels = 0;
+                int brightPixels = 0;
+                for (int pi = 0; pi < total; pi++)
+                {
+                    int off = pi * 4;
+                    byte b = bgra[off], g = bgra[off + 1], r = bgra[off + 2];
+                    if ((b | g | r) != 0)
+                    {
+                        bgra[off + 3] = 255;
+                        colorPixels++;
+                        if (b >= 210 && g >= 210 && r >= 210) brightPixels++;
+                    }
+                }
+                if (colorPixels == 0) return false;
+                if (brightPixels == colorPixels)
+                {
+                    // 全白 XOR 反色光标（如 IDC_IBEAM）：主干转深黑，外圈加 1px 白描边。
+                    bool[] core = new bool[total];
+                    for (int pi = 0; pi < total; pi++)
+                    {
+                        int off = pi * 4;
+                        if (bgra[off + 3] != 0)
+                        {
+                            core[pi] = true;
+                            bgra[off] = 20;
+                            bgra[off + 1] = 20;
+                            bgra[off + 2] = 20;
+                            bgra[off + 3] = 255;
+                        }
+                    }
+                    PaintCursorOutline(bgra, core, w, h, 255, 255, 255, 230);
+                }
+                Log.Write("cursor mask=0, synthesized from rgb=" + colorPixels);
+                return true;
+            }
+
+            int opaqueCount = 0;
+            int allBright = 0;
+            int allDark = 0;
+            for (int pi = 0; pi < total; pi++)
+            {
+                int off = pi * 4;
+                if (bgra[off + 3] == 0) continue;
+                opaqueCount++;
+                byte b = bgra[off], g = bgra[off + 1], r = bgra[off + 2];
+                if (b >= 215 && g >= 215 && r >= 215) allBright++;
+                else if (b <= 80 && g <= 80 && r <= 80) allDark++;
+            }
+            if (opaqueCount == 0) return false;
+
+            if (allBright == opaqueCount)
+            {
+                // 纯白无深色边框的光标：细线条（如 I 型/十字）主干转深黑 + 白描边；实心块加深色描边。
+                bool[] core = new bool[total];
+                for (int pi = 0; pi < total; pi++)
+                    if (bgra[pi * 4 + 3] != 0) core[pi] = true;
+                int interior = 0;
+                for (int row = 1; row < h - 1; row++)
+                {
+                    for (int col = 1; col < w - 1; col++)
+                    {
+                        int idx = row * w + col;
+                        if (core[idx] && core[idx - 1] && core[idx + 1] && core[idx - w] && core[idx + w])
+                            interior++;
+                    }
+                }
+                if (interior * 4 < opaqueCount)
+                {
+                    for (int pi = 0; pi < total; pi++)
+                    {
+                        if (!core[pi]) continue;
+                        int off = pi * 4;
+                        bgra[off] = 20;
+                        bgra[off + 1] = 20;
+                        bgra[off + 2] = 20;
+                        bgra[off + 3] = 255;
+                    }
+                    PaintCursorOutline(bgra, core, w, h, 255, 255, 255, 230);
+                }
+                else
+                {
+                    PaintCursorOutline(bgra, core, w, h, 20, 20, 20, 235);
+                }
+            }
+            else if (allDark == opaqueCount)
+            {
+                // 纯黑无浅色边框的单色光标：补 1px 淡白描边，深色界面下不隐身。
+                bool[] core = new bool[total];
+                for (int pi = 0; pi < total; pi++)
+                    if (bgra[pi * 4 + 3] != 0) core[pi] = true;
+                PaintCursorOutline(bgra, core, w, h, 255, 255, 255, 220);
+            }
+            return true;
+        }
+
+        static void PaintCursorOutline(byte[] bgra, bool[] core, int w, int h,
+            byte b, byte g, byte r, byte a)
+        {
+            for (int row = 0; row < h; row++)
+            {
+                for (int col = 0; col < w; col++)
+                {
+                    int idx = row * w + col;
+                    if (core[idx]) continue;
+                    bool adj = (col > 0 && core[idx - 1])
+                        || (col + 1 < w && core[idx + 1])
+                        || (row > 0 && core[idx - w])
+                        || (row + 1 < h && core[idx + w]);
+                    if (!adj) continue;
+                    int off = idx * 4;
+                    bgra[off] = b;
+                    bgra[off + 1] = g;
+                    bgra[off + 2] = r;
+                    bgra[off + 3] = a;
+                }
+            }
         }
 
         public byte ReadByte()
@@ -1118,8 +1293,9 @@ namespace NewLanVncViewer
 
         string ReadString(int len)
         {
-            if (len <= 0) return "";
-            if (len > 1024 * 1024) throw new Exception("服务端字段长度超出限制");
+            // VR-02: 仅 len == 0 返回空串；负值（大 uint 强转）必须抛异常避免流失步。
+            if (len == 0) return "";
+            if (len < 0 || len > 1024 * 1024) throw new IOException("服务端字段长度超出限制");
             byte[] b = new byte[len];
             ReadExact(b, 0, len);
             return Encoding.UTF8.GetString(b);

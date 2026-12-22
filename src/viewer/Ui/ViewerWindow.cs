@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -137,21 +137,35 @@ namespace NewLanVncViewer
         TextBlock transferText;
         ProgressBar transferBar;
         DispatcherTimer transferHideTimer;
+        enum ForwardItemState
+        {
+            Pending = 0,
+            SentWaitDrop = 1,
+            Succeeded = 2,
+            Failed = 3,
+            Cancelled = 4,
+            Unconfirmed = 5
+        }
+
         TaskbarItemInfo taskbarInfo;
         readonly HashSet<int> dragSendIds = new HashSet<int>();
+        readonly HashSet<int> dragDropExpectedIds = new HashSet<int>();
+        readonly HashSet<int> dragSendBytesCountedIds = new HashSet<int>();
         readonly Dictionary<int, long> dragSendSizes = new Dictionary<int, long>();
+        readonly Dictionary<int, ForwardItemState> dragItemStates = new Dictionary<int, ForwardItemState>();
+        readonly Dictionary<int, string> dragItemErrors = new Dictionary<int, string>();
         int dragSendTotalItems;
         int dragSendFinishedItems;                    // 已发送完或已失败的文件数
         int dragSendFailedItems;
+        int dragDropExpectedCount;                    // 本批需要等远端 0x28 放置回执的散文件总数
+        int dragDropRegisteredCount;
         long dragSendTotalBytes;
         long dragSendCompletedBytes;
         int dragSendCurrentId = -1;
         int dragSendCurrentPct;
         string dragSendCurrentName = "";
         bool dragSendActive;
-        bool dragSendWaitDrop;                        // 单文件要等远端 0x28 落点结果
-        byte dragDropResult = 255;
-        string dragDropMsg = "";
+        bool dragSendWaitDrop;                        // 存在散文件，要等远端 0x28 落点结果
         bool dragDropTimedOut;
         DateTime transferLastUi = DateTime.MinValue;  // 进度事件节流（避免刷爆 Dispatcher）
         string pullCurrentName = "";
@@ -167,7 +181,12 @@ namespace NewLanVncViewer
         uint lastClipSeq;
         ClipboardClient clipClient;
         ChatClient chatClient;
+        readonly object chatConnectLk = new object();
         ChatWindow chatWindow;
+        NewLanVnc.Audio.AudioClient audioClient;
+        NewLanVnc.Audio.AudioControlDialog audioDialog;
+        bool audioConnecting;
+        System.Windows.Forms.Screen savedFullscreenScreen;
         bool clipConnecting;
         int clipRetries;                     // 剪贴板通道自动重连次数（成功即清零）
         DispatcherTimer clipRetryTimer;      // 断线 3 秒后重试一次
@@ -193,9 +212,9 @@ namespace NewLanVncViewer
             // 参数不要叫 client：构造期挂的 Closed/StateChanged 闭包会按名字捕获它，
             // 自动重连替换 client 字段后，关窗仍会去 Dispose 第一次连接的旧对象（S1）。
             this.client = initialClient;
-            // 统一成 host:port：RfbClient 协商编码时用的是解析后的 Host + Port，
+            // 统一成 host:port（IPv6 带方括号）：RfbClient 协商编码时用的是解析后的 Host + Port，
             // 早期这里存的是用户原始输入（可能带端口、也可能不带），导致"记住的画质"读不到。
-            hostAddress = client.Host + ":" + client.Port;
+            hostAddress = FormatHostPort(client.Host, client.Port);
             connectHost = client.Host;
             connectPort = client.Port;
             connectPassword = client.Password;
@@ -412,7 +431,8 @@ namespace NewLanVncViewer
             // 如果 view 先加、statusBorder 后加，状态栏会吞掉整个窗口、画面被挤到左侧。
             // view 必须最后加（见 statusBorder 之后）。
 
-            // 工具栏覆盖在画面上方；鼠标移到顶部 8px 才出现
+            // 工具栏覆盖在画面上方居中（只占自身宽度，绝不横向铺满，避免吞掉左右两侧的远端点击）
+            topBar.HorizontalAlignment = HorizontalAlignment.Center;
             topBar.VerticalAlignment = VerticalAlignment.Top;
             Panel.SetZIndex(topBar, 150);
             view.Children.Add(topBar);
@@ -443,13 +463,19 @@ namespace NewLanVncViewer
             {
                 // 正在拖远端内容时不弹，否则把窗口拖到顶边最大化会被挡住
                 if (buttonMask != 0) return;
-                if (e.GetPosition(view).Y <= 8) ShowTopBar();
+                Point pos = e.GetPosition(view);
+                // 宽窗下避开右上角 140px（远端最大化窗口的关闭按钮区），减少误弹；
+                // 即便工具栏已展开，因 topBar 仅居中包自身宽度，左右空白处也可直接点击远端画面。
+                if (pos.Y <= 8 && (view.ActualWidth < 600 || pos.X < view.ActualWidth - 140))
+                    ShowTopBar();
             };
             topBar.MouseEnter += delegate { barHover = true; ShowTopBar(); };
             topBar.MouseLeave += delegate { barHover = false; ScheduleBarHide(); };
 
             scroll = new ScrollViewer();
             scroll.Background = Brushes.Black;
+            scroll.Resources[typeof(System.Windows.Controls.Primitives.ScrollBar)] =
+                NewLanVnc.Theme.BuildDarkCanvasScrollBarStyle();
             scroll.HorizontalScrollBarVisibility = ScrollBarVisibility.Auto;
             scroll.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
             scroll.HorizontalContentAlignment = HorizontalAlignment.Center;
@@ -611,6 +637,7 @@ namespace NewLanVncViewer
             image.MouseDown += OnMouseDown;
             image.MouseUp += OnMouseUp;
             image.MouseWheel += OnMouseWheel;
+            image.LostMouseCapture += delegate { ReleaseMouseButtons(); };
             image.MouseEnter += delegate { image.Focus(); UpdateCursorOverlay(); };
             image.MouseLeave += delegate { mouseOverContent = false; UpdateCursorOverlay(); };
             view.SizeChanged += delegate
@@ -621,7 +648,11 @@ namespace NewLanVncViewer
             scroll.ScrollChanged += delegate { UpdateCursorOverlay(); };
 
             PreviewKeyDown += OnPreviewKeyDown;
-            Deactivated += delegate { if (keyboardCaptured) ReleaseKeyboard(); };
+            Deactivated += delegate
+            {
+                if (keyboardCaptured) ReleaseKeyboard();
+                ReleaseMouseButtons();
+            };
             PreviewKeyUp += OnPreviewKeyUp;
             InputMethod.SetIsInputMethodEnabled(view, false);
             InputMethod.SetIsInputMethodEnabled(image, false);
@@ -725,6 +756,7 @@ namespace NewLanVncViewer
                 if (chatWindow != null) { chatWindow.Close(); chatWindow = null; }
                 if (chatClient != null) { chatClient.Dispose(); chatClient = null; }
                 if (clipClient != null) { clipClient.Dispose(); clipClient = null; }
+                CloseAudioResources();
                 client.Dispose();
             };
             lastBytes = client.BytesReceived;
@@ -860,6 +892,17 @@ namespace NewLanVncViewer
                     RenderTick(null, null);
                 });
             };
+            // P2-10: 订阅完成后立即检查是否已在 AttachClient 之前断开（Connect 返回前即启动 reader），
+            // 防止漏收唯一一次 Disconnected 事件而永久停在黑屏/旧画面。
+            if (!c.IsConnected)
+            {
+                string reason = c.LastFailReason ?? "连接已中断";
+                Dispatcher.BeginInvoke((Action)delegate
+                {
+                    if (disposed || c != client) return;
+                    StartReconnect(reason);
+                });
+            }
         }
 
         /// <summary>断线不关窗：显示覆盖层并在后台重连，保留缩放/全屏/位置。</summary>
@@ -894,6 +937,7 @@ namespace NewLanVncViewer
             int attempt = 0;
             DateTime deadline = DateTime.Now.AddMinutes(3);   // 覆盖加域重启 60–120 秒
             string lastError = "";
+            bool certRejected = false;
             while (gen == reconnectGen && !reconnectCancel && !disposed && DateTime.Now < deadline)
             {
                 int delay = attempt < fast.Length ? fast[attempt] : 10000;
@@ -905,6 +949,21 @@ namespace NewLanVncViewer
                 SetReconnectText("正在重连（第 " + attempt + " 次）…");
                 RfbClient c = null;
                 try { c = RfbConnector.Connect(connectHost, connectPort, connectPassword, this, connectPlain); }
+                catch (CertMismatchException ex)
+                {
+                    // N03-4 + R3-03-2: 用户已拒绝变更证书，立即停止自动重连，并校验代际防旧线程误取消新一次重连
+                    lastError = "对方证书已变化且未获信任（" + ex.Message + "）";
+                    certRejected = true;
+                    if (gen == reconnectGen) reconnectCancel = true;
+                    break;
+                }
+                catch (CertNotTrustedException ex)
+                {
+                    lastError = "未信任对方证书（" + ex.Message + "）";
+                    certRejected = true;
+                    if (gen == reconnectGen) reconnectCancel = true;
+                    break;
+                }
                 catch (Exception e) { lastError = e.Message; }
                 if (c != null)
                 {
@@ -928,9 +987,16 @@ namespace NewLanVncViewer
                 reconnecting = false;
                 reconnectRetry.IsEnabled = true;
                 reconnectCancelBtn.IsEnabled = false;
-                reconnectText.Text = cancelled
-                    ? "已取消重连。\n可点「立即重试」或关闭窗口。"
-                    : "重连超时（3 分钟）。\n可点「立即重试」，或检查被控端是否已启动协助。";
+                if (certRejected)
+                {
+                    reconnectText.Text = "已停止自动重连：对方证书未获信任。\n确认对方安全后可点「立即重试」重新核对证书。";
+                }
+                else
+                {
+                    reconnectText.Text = cancelled
+                        ? "已取消重连。\n可点「立即重试」或关闭窗口。"
+                        : "重连超时（3 分钟）。\n可点「立即重试」，或检查被控端是否已启动协助。";
+                }
             });
         }
 
@@ -970,6 +1036,7 @@ namespace NewLanVncViewer
             if (clipClient != null) { try { clipClient.Dispose(); } catch (Exception) { } clipClient = null; }
             if (chatWindow != null) { try { chatWindow.Close(); } catch (Exception) { } chatWindow = null; }
             if (chatClient != null) { try { chatClient.Dispose(); } catch (Exception) { } chatClient = null; }
+            CloseAudioResources();
 
             HookClient(c);
             if (subscreen)
@@ -1108,77 +1175,96 @@ namespace NewLanVncViewer
             b.ToolTip = p.Length >= 3 ? p[2] : "";
         }
 
+        static string FormatHostPort(string host, int port)
+        {
+            if (string.IsNullOrEmpty(host)) return ":" + port;
+            string h = host.Trim();
+            if (h.IndexOf(':') >= 0 && !h.StartsWith("[", StringComparison.Ordinal))
+                return "[" + h + "]:" + port;
+            return h + ":" + port;
+        }
+
+        /// <summary>
+        /// UI-05: 统一单飞建立 ChatClient（仅在后台线程调用），防止四路入口并发建连冲突
+        /// 触发服务端唯一槽位踢人并泄漏孤儿连接。
+        /// </summary>
+        ChatClient EnsureChatClientBackground(out string error)
+        {
+            error = null;
+            if (disposed) { error = "窗口已关闭"; return null; }
+            ChatClient existing = chatClient;
+            if (existing != null) return existing;
+            lock (chatConnectLk)
+            {
+                if (disposed) { error = "窗口已关闭"; return null; }
+                existing = chatClient;
+                if (existing != null) return existing;
+                ChatClient created;
+                try
+                {
+                    created = ChatClient.Connect(client.Host, client.Port, client.Password);
+                }
+                catch (Exception e)
+                {
+                    error = e.Message;
+                    return null;
+                }
+                if (disposed)
+                {
+                    try { created.Dispose(); } catch (Exception) { }
+                    error = "窗口已关闭";
+                    return null;
+                }
+                ChatClient attached = null;
+                try
+                {
+                    Dispatcher.Invoke((Action)delegate
+                    {
+                        attached = AttachChatClient(created);
+                    });
+                }
+                catch (Exception e)
+                {
+                    try { created.Dispose(); } catch (Exception) { }
+                    error = e.Message;
+                    return null;
+                }
+                return attached;
+            }
+        }
+
         /// <summary>静默建连（不弹聊天窗）后让远端打开浏览器/资源管理器。</summary>
         void SendShell(byte kind, string target)
         {
+            if (subscreen || client.Plain) return;
             notice = "正在远端打开…";
             noticeUntil = DateTime.Now.AddSeconds(4);
             Task.Run(delegate
             {
-                ChatClient cc = chatClient;
+                string err;
+                ChatClient cc = EnsureChatClientBackground(out err);
                 if (cc == null)
                 {
-                    try { cc = ChatClient.Connect(client.Host, client.Port, client.Password); }
-                    catch (Exception e)
+                    Dispatcher.BeginInvoke((Action)delegate
                     {
-                        Dispatcher.BeginInvoke((Action)delegate
-                        {
-                            notice = "打开失败：" + e.Message;
-                            noticeUntil = DateTime.Now.AddSeconds(8);
-                        });
-                        return;
-                    }
-                    ChatClient created = cc;
-                    Dispatcher.BeginInvoke((Action)delegate { AttachChatClient(created); });
+                        notice = "打开失败：" + (err ?? "无法连接通道");
+                        noticeUntil = DateTime.Now.AddSeconds(8);
+                    });
+                    return;
                 }
                 cc.SendShellOpen(kind, target);
             });
         }
 
-        int pullIdSeq;
-
-        /// <summary>同步向被控端要一段文件数据（虚拟拖放的 IStream 在 OLE 线程调用）。</summary>
-        byte[] PullBlock(string path, long offset, int len)
-        {
-            ChatClient cc = chatClient;
-            if (cc == null || len <= 0) return new byte[0];
-            int id = System.Threading.Interlocked.Increment(ref pullIdSeq);
-            using (System.Threading.ManualResetEventSlim ev =
-                new System.Threading.ManualResetEventSlim(false))
-            {
-                byte[] result = null;
-                Action<int, long, byte[]> handler = delegate(int rid, long off, byte[] data)
-                {
-                    if (rid != id) return;
-                    result = data;
-                    ev.Set();
-                };
-                cc.FileBlock += handler;
-                try
-                {
-                    cc.SendFileRead(id, offset, len, path);
-                    ev.Wait(15000);
-                }
-                finally { cc.FileBlock -= handler; }
-                return result ?? new byte[0];
-            }
-        }
-
         /// <summary>拖出画面时静默建连并请求远端探测（不弹聊天窗）。</summary>
         void ProbeDragOut()
         {
+            if (subscreen || client.Plain) return;
             Task.Run(delegate
             {
-                ChatClient cc = chatClient;
-                if (cc == null)
-                {
-                    try { cc = ChatClient.Connect(client.Host, client.Port, client.Password); }
-                    catch (Exception) { return; }
-                    ChatClient created = cc;
-                    // 必须同步挂好事件再探测：BeginInvoke 是异步的，
-                    // 首次连接时探测回包可能早于订阅而丢失。
-                    Dispatcher.Invoke((Action)delegate { AttachChatClient(created); });
-                }
+                string err;
+                ChatClient cc = EnsureChatClientBackground(out err);
+                if (cc == null) return;
                 cc.SendDragOutProbe();
             });
         }
@@ -1468,22 +1554,7 @@ namespace NewLanVncViewer
             }
             if (dropPending && DateTime.Now > dropPendingUntil)
             {
-                // 远端目标弹了确认框或拖放卡住：不能一直锁着键鼠
-                dropPending = false;
-                notice = "远端放置超时，已恢复输入";
-                noticeUntil = DateTime.Now.AddSeconds(4);
-                if (dragSendActive && dragSendWaitDrop && !dragDropTimedOut)
-                {
-                    // 只是“恢复输入”的超时，不代表文件发送失败：
-                    // 发送还没完成就继续显示进度；已完成则收尾。
-                    dragDropTimedOut = true;
-                    if (dragSendFinishedItems >= dragSendTotalItems)
-                    {
-                        dragSendActive = false;
-                        ShowTransfer("远端放置超时", 100, false);
-                        HideTransferSoon(5000);
-                    }
-                }
+                OnForwardDropTimeout();
             }
             // 反向拉取超时按"持续无进展"计算：每次进度事件都会顺延 pullDeadline（F8）。
             if (dragPullWanted > 0)
@@ -1907,24 +1978,40 @@ namespace NewLanVncViewer
             }
         }
 
+        void ReleaseMouseButtons()
+        {
+            if (buttonMask == 0) return;
+            buttonMask = 0;
+            dragProbed = false;
+            try { if (client != null) client.SendPointerImmediate(0, lastX, lastY); } catch (Exception) { }
+            try { if (image != null && image.IsMouseCaptured) image.ReleaseMouseCapture(); } catch (Exception) { }
+        }
+
         void OnPreviewKeyUp(object sender, KeyEventArgs e)
         {
+            Key k = RealKey(e);
+            // P2-11: 对已记录按下的键（downKeys）无条件补发 key-up 并清除，
+            // 防止按住 Shift 点缩放框或切入扩展屏后松手导致远端永久卡键。
+            uint heldSym = 0;
+            bool hadHeld = (k != Key.ImeProcessed && downKeys.TryGetValue(k, out heldSym));
+            if (hadHeld)
+            {
+                downKeys.Remove(k);
+                try { client.SendKey(false, heldSym); } catch (Exception) { }
+            }
             if (IsLocalEditorFocused()) return;
             if (subscreen) return;
             if (ExtensionActive) return;
-            if (RealKey(e) == Key.F11)
+            if (k == Key.F11)
             {
                 e.Handled = true;
                 return;
             }
             if (!keyboardCaptured) return;
-            Key k = RealKey(e);
             if (k == Key.ImeProcessed) return;
-            // 优先发按下时记下的 keysym：Shift 在中间被松开时重新换算会得到另一个 keysym，
-            // 服务端虽然最终映射到同一个 VK，但 up/down 配对更严谨。
+            if (hadHeld) { e.Handled = true; return; }
             uint sym;
-            if (downKeys.TryGetValue(k, out sym)) downKeys.Remove(k);
-            else if (!InputMapper.TryMap(k, out sym)) return;
+            if (!InputMapper.TryMap(k, out sym)) return;
             client.SendKey(false, sym);
             e.Handled = true;
         }
@@ -2256,11 +2343,35 @@ namespace NewLanVncViewer
             if (btnQuick2 != null) btnQuick2.IsEnabled = !subscreen;
             if (toolQuick1 != null) toolQuick1.IsEnabled = !subscreen;
             if (toolQuick2 != null) toolQuick2.IsEnabled = !subscreen;
+            // UI-01: 新版悬浮工具栏的 Ctrl+Alt+Del、剪贴板、键盘捕获按钮在副屏只读模式下必须同步禁用。
+            if (toolSas != null)
+            {
+                toolSas.IsEnabled = !subscreen && !client.Plain;
+                toolSas.ToolTip = subscreen
+                    ? "副屏只读模式下不可发送 Ctrl+Alt+Del"
+                    : (client.Plain ? "标准 VNC 模式不支持 Ctrl+Alt+Del"
+                        : "让被控端发送 Ctrl+Alt+Del（服务模式下可进入登录/锁屏界面）");
+            }
+            if (toolClip != null)
+            {
+                toolClip.IsEnabled = !subscreen && !client.Plain;
+                toolClip.ToolTip = subscreen
+                    ? "副屏只读模式下不可同步剪贴板"
+                    : (client.Plain ? "标准 VNC 模式不支持剪贴板同步" : "剪贴板同步（默认关闭）");
+            }
+            if (toolKbd != null)
+            {
+                toolKbd.IsEnabled = !subscreen;
+                toolKbd.ToolTip = subscreen
+                    ? "副屏只读模式下不发送键盘输入"
+                    : "键盘已捕获 · 点击释放（Ctrl+Alt+Shift+F12）";
+            }
             image.AllowDrop = !subscreen;
             if (!subscreen && !client.Plain)
             {
                 if (btnSas != null) btnSas.ToolTip = "让被控端发送 Ctrl+Alt+Del（服务模式下可进入登录/锁屏界面）";
             }
+            SyncInputToggles();
         }
 
         void UpdateTitle()
@@ -2274,6 +2385,15 @@ namespace NewLanVncViewer
 
         [DllImport("kernel32.dll", SetLastError = true)]
         static extern uint SetThreadExecutionState(uint esFlags);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+
+        static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
+        const uint SWP_NOZORDER = 0x0004;
+        const uint SWP_NOACTIVATE = 0x0010;
+        const uint SWP_FRAMECHANGED = 0x0020;
+        const uint SWP_SHOWWINDOW = 0x0040;
 
         /// <summary>副屏模式下电源计划里的“关闭显示器/睡眠”不应把这块无线副屏灭掉。</summary>
         void SetKeepAwake(bool on)
@@ -2296,6 +2416,14 @@ namespace NewLanVncViewer
         {
             if (!fullscreen)
             {
+                // UI-02: 必须在 WindowState = Normal 之前先锁定当前所在显示器，
+                // 否则移至副屏的最大化窗口先还原为 Normal 时会弹回主屏 RestoreBounds，导致全屏到错误显示器。
+                IntPtr hwnd = new WindowInteropHelper(this).Handle;
+                System.Windows.Forms.Screen targetScreen = null;
+                try { if (hwnd != IntPtr.Zero) targetScreen = System.Windows.Forms.Screen.FromHandle(hwnd); }
+                catch (Exception) { }
+                savedFullscreenScreen = targetScreen;
+
                 savedStyle = WindowStyle;
                 savedState = WindowState;
                 savedResize = ResizeMode;
@@ -2315,15 +2443,29 @@ namespace NewLanVncViewer
                 statusBorder.Visibility = Visibility.Collapsed;
                 try
                 {
-                    IntPtr hwnd = new WindowInteropHelper(this).Handle;
-                    System.Windows.Forms.Screen screen = System.Windows.Forms.Screen.FromHandle(hwnd);
-                    DpiScale dpi = VisualTreeHelper.GetDpi(this);
-                    double sx = dpi.DpiScaleX <= 0 ? 1.0 : dpi.DpiScaleX;
-                    double sy = dpi.DpiScaleY <= 0 ? 1.0 : dpi.DpiScaleY;
-                    Left = screen.Bounds.Left / sx;
-                    Top = screen.Bounds.Top / sy;
-                    Width = screen.Bounds.Width / sx;
-                    Height = screen.Bounds.Height / sy;
+                    if (hwnd == IntPtr.Zero) hwnd = new WindowInteropHelper(this).Handle;
+                    if (targetScreen == null && hwnd != IntPtr.Zero)
+                        targetScreen = System.Windows.Forms.Screen.FromHandle(hwnd);
+                    if (targetScreen != null && hwnd != IntPtr.Zero)
+                    {
+                        System.Drawing.Rectangle b = targetScreen.Bounds;
+                        // UI-02: 单次物理像素 SetWindowPos 精准覆盖目标副屏，避免跨 DPI 换算偏差。
+                        if (!SetWindowPos(hwnd, HWND_TOPMOST, b.Left, b.Top, b.Width, b.Height,
+                            SWP_FRAMECHANGED | SWP_SHOWWINDOW))
+                        {
+                            DpiScale dpi = VisualTreeHelper.GetDpi(this);
+                            double sx = dpi.DpiScaleX <= 0 ? 1.0 : dpi.DpiScaleX;
+                            double sy = dpi.DpiScaleY <= 0 ? 1.0 : dpi.DpiScaleY;
+                            Left = b.Left / sx;
+                            Top = b.Top / sy;
+                            Width = b.Width / sx;
+                            Height = b.Height / sy;
+                        }
+                    }
+                    else
+                    {
+                        WindowState = WindowState.Maximized;
+                    }
                 }
                 catch (Exception)
                 {
@@ -2357,11 +2499,24 @@ namespace NewLanVncViewer
                 statusBorder.Visibility = Visibility.Visible;
                 WindowStyle = savedStyle;
                 ResizeMode = savedResize;
-                Left = savedLeft;
-                Top = savedTop;
-                Width = savedWidth;
-                Height = savedHeight;
+                IntPtr hwnd = new WindowInteropHelper(this).Handle;
+                if (savedState == WindowState.Maximized && savedFullscreenScreen != null && hwnd != IntPtr.Zero)
+                {
+                    System.Drawing.Rectangle wa = savedFullscreenScreen.WorkingArea;
+                    int rw = Math.Max(400, Math.Min(1200, wa.Width - 80));
+                    int rh = Math.Max(300, Math.Min(800, wa.Height - 80));
+                    SetWindowPos(hwnd, IntPtr.Zero, wa.Left + 40, wa.Top + 40, rw, rh,
+                        SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+                }
+                else
+                {
+                    Left = savedLeft;
+                    Top = savedTop;
+                    Width = savedWidth;
+                    Height = savedHeight;
+                }
                 WindowState = savedState;
+                savedFullscreenScreen = null;
                 fullscreen = false;
                 // 退出全屏恢复进入前的视图模式（进入时可能被自动切成 1:1）。
                 viewMode = modeBeforeFullscreen;
@@ -2633,6 +2788,68 @@ namespace NewLanVncViewer
             noticeUntil = DateTime.Now.AddSeconds(5);
         }
 
+        static bool IsWindowsReservedDeviceName(string seg)
+        {
+            if (string.IsNullOrEmpty(seg)) return false;
+            string stem = seg;
+            int dot = stem.IndexOf('.');
+            if (dot >= 0) stem = stem.Substring(0, dot);
+            stem = stem.Trim().ToUpperInvariant();
+            switch (stem)
+            {
+                case "CON": case "PRN": case "AUX": case "NUL":
+                case "COM1": case "COM2": case "COM3": case "COM4": case "COM5":
+                case "COM6": case "COM7": case "COM8": case "COM9":
+                case "LPT1": case "LPT2": case "LPT3": case "LPT4": case "LPT5":
+                case "LPT6": case "LPT7": case "LPT8": case "LPT9":
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
+        static string StripBidiControls(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            StringBuilder sb = null;
+            for (int i = 0; i < s.Length; i++)
+            {
+                char c = s[i];
+                bool bidi = (c >= '\u202A' && c <= '\u202E') || (c >= '\u2066' && c <= '\u2069')
+                    || c == '\u200E' || c == '\u200F' || c == '\u061C' || c < 0x20;
+                if (bidi)
+                {
+                    if (sb == null) { sb = new StringBuilder(s.Length); sb.Append(s, 0, i); }
+                }
+                else if (sb != null) sb.Append(c);
+            }
+            return sb == null ? s : sb.ToString();
+        }
+
+        static bool HasReparsePointUnder(string rootFull, string fullPath)
+        {
+            try
+            {
+                string cur = Path.GetDirectoryName(fullPath);
+                string rootNorm = rootFull.TrimEnd('\\');
+                while (!string.IsNullOrEmpty(cur) && cur.Length >= rootNorm.Length)
+                {
+                    if (Directory.Exists(cur))
+                    {
+                        FileAttributes attr = File.GetAttributes(cur);
+                        if ((attr & FileAttributes.ReparsePoint) != 0) return true;
+                    }
+                    if (string.Equals(cur.TrimEnd('\\'), rootNorm, StringComparison.OrdinalIgnoreCase)) break;
+                    cur = Path.GetDirectoryName(cur);
+                }
+                return false;
+            }
+            catch (Exception) { return true; }
+        }
+
+        int clipConfirmActive;
+        int zipConfirmActive;
+
         /// <summary>
         /// 远端 Ctrl+C 的文件/文件夹：按相对路径重建到独立临时目录，再放进本机剪贴板。
         /// 目录项路径以 '/' 结尾；只有顶层项进剪贴板，子项由系统展开。
@@ -2645,45 +2862,117 @@ namespace NewLanVncViewer
                 string root = Path.Combine(Path.GetTempPath(), "NewLanVncClip",
                     DateTime.Now.ToString("yyyyMMdd_HHmmss_fff"));
                 Directory.CreateDirectory(root);
+                string rootFull = Path.GetFullPath(root);
+                string rootPrefix = rootFull.TrimEnd('\\') + "\\";
                 System.Collections.Specialized.StringCollection list =
                     new System.Collections.Specialized.StringCollection();
                 HashSet<string> usedFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+                List<string> highRiskNames = new List<string>();
+                long highRiskBytes = 0;
+                List<string[]> parsedParts = new List<string[]>(names.Count);
+                List<bool> parsedIsDir = new List<bool>(names.Count);
                 for (int i = 0; i < names.Count; i++)
                 {
-                    string rel = (names[i] ?? "").Replace('\\', '/').TrimStart('/');
+                    string rel = StripBidiControls(names[i] ?? "").Replace('\\', '/').TrimStart('/');
                     bool isDir = rel.EndsWith("/");
                     string[] parts = rel.TrimEnd('/').Split('/');
                     List<string> safeParts = new List<string>();
                     foreach (string part in parts)
                     {
-                        string s = part ?? "";
+                        string s = StripBidiControls(part ?? "");
                         foreach (char c in Path.GetInvalidFileNameChars()) s = s.Replace(c, '_');
-                        if (s.Length == 0 || s == "." || s == "..") continue;   // 防路径穿越
+                        // P0-01: 先剥离尾随空格与点号，防止 ".. " 穿越父目录
+                        s = s.Trim().TrimEnd('.', ' ');
+                        if (s.Length == 0 || s == "." || s == "..") continue;
+                        if (IsWindowsReservedDeviceName(s)) s = "_" + s;
                         safeParts.Add(s);
                     }
-                    if (safeParts.Count == 0) continue;
-                    string full = root;
-                    for (int k = 0; k < safeParts.Count; k++) full = Path.Combine(full, safeParts[k]);
+                    parsedParts.Add(safeParts.ToArray());
+                    parsedIsDir.Add(isDir);
+                    if (!isDir && safeParts.Count > 0)
+                    {
+                        string leaf = safeParts[safeParts.Count - 1];
+                        long fileLen = (contents[i] != null ? contents[i].Length : 0);
+                        // P2-19: 传入真实文件大小，使 >10MB 普通大文件与高危扩展名均走确认
+                        if (ChatFiles.NeedsConfirm(leaf, fileLen))
+                        {
+                            highRiskNames.Add(leaf);
+                            highRiskBytes += fileLen;
+                        }
+                    }
+                }
+
+                // P2-19 + N01-3: 剪贴板包含可执行/脚本/大文件时单飞确认，禁止远端连续帧堆叠嵌套模态窗
+                if (highRiskNames.Count > 0)
+                {
+                    if (Interlocked.CompareExchange(ref clipConfirmActive, 1, 0) != 0)
+                    {
+                        notice = "已有待确认的高危剪贴板文件，已跳过并发请求";
+                        noticeUntil = DateTime.Now.AddSeconds(5);
+                        return;
+                    }
+                    string summary = highRiskNames.Count == 1
+                        ? highRiskNames[0]
+                        : (highRiskNames[0] + " 等 " + highRiskNames.Count + " 个可执行/大文件");
+                    bool allowHighRisk = false;
+                    try
+                    {
+                        ReceiveConfirmWindow dlg = new ReceiveConfirmWindow(
+                            summary, ChatFiles.FormatSize(highRiskBytes), "本机剪贴板临时目录（高危或大文件）");
+                        try { dlg.Owner = this; } catch (Exception) { }
+                        allowHighRisk = (dlg.ShowDialog() == true);
+                    }
+                    catch (Exception) { allowHighRisk = false; }
+                    finally { Interlocked.Exchange(ref clipConfirmActive, 0); }
+                    if (!allowHighRisk)
+                    {
+                        notice = "已拒绝远端剪贴板中的高危/大文件：" + summary;
+                        noticeUntil = DateTime.Now.AddSeconds(6);
+                        return;
+                    }
+                }
+
+                for (int i = 0; i < names.Count; i++)
+                {
+                    string[] safeParts = parsedParts[i];
+                    bool isDir = parsedIsDir[i];
+                    if (safeParts.Length == 0) continue;
+                    string full = rootFull;
+                    for (int k = 0; k < safeParts.Length; k++) full = Path.Combine(full, safeParts[k]);
+                    string fullNorm;
+                    try { fullNorm = Path.GetFullPath(full); }
+                    catch (Exception) { continue; }
+                    if (!fullNorm.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase))
+                    {
+                        Log.Write("clipboard path traversal blocked: " + (names[i] ?? ""));
+                        continue;
+                    }
+                    if (HasReparsePointUnder(rootFull, fullNorm)) continue;
+
                     if (isDir)
                     {
-                        Directory.CreateDirectory(full);
-                        if (safeParts.Count == 1) list.Add(full);
+                        Directory.CreateDirectory(fullNorm);
+                        if (safeParts.Length == 1) list.Add(fullNorm);
                     }
                     else
                     {
-                        Directory.CreateDirectory(Path.GetDirectoryName(full));
+                        string parentDir = Path.GetDirectoryName(fullNorm);
+                        Directory.CreateDirectory(parentDir);
+                        if (HasReparsePointUnder(rootFull, fullNorm)) continue;
                         // 同批同名（旧版发送端）也不能互相覆盖：后到的自动改名（F1）。
-                        string target = full;
+                        string target = fullNorm;
                         int n = 1;
                         while (File.Exists(target) || usedFiles.Contains(target))
                         {
-                            target = Path.Combine(Path.GetDirectoryName(full),
-                                Path.GetFileNameWithoutExtension(full) + " (" + (n++) + ")" +
-                                Path.GetExtension(full));
+                            target = Path.Combine(parentDir,
+                                Path.GetFileNameWithoutExtension(fullNorm) + " (" + (n++) + ")" +
+                                Path.GetExtension(fullNorm));
                         }
                         File.WriteAllBytes(target, contents[i]);
+                        ChatFiles.ApplyMarkOfTheWeb(target);
                         usedFiles.Add(target);
-                        if (safeParts.Count == 1) list.Add(target);
+                        if (safeParts.Length == 1) list.Add(target);
                     }
                 }
                 if (list.Count == 0) return;
@@ -2761,10 +3050,78 @@ namespace NewLanVncViewer
             noticeUntil = DateTime.Now.AddSeconds(3);
         }
 
-        void AttachChatClient(ChatClient cc)
+        ChatClient AttachChatClient(ChatClient cc)
         {
-            if (disposed) { cc.Dispose(); return; }
+            if (disposed) { cc.Dispose(); return null; }
+            if (chatClient != null && !ReferenceEquals(chatClient, cc))
+            {
+                // UI-05: 已有活跃连接时释放冗余新连接，绝不覆盖旧连接造成孤儿占死服务端槽位。
+                try { cc.Dispose(); } catch (Exception) { }
+                return chatClient;
+            }
             chatClient = cc;
+            // P1-05 + N01-5 + N01-7: 聊天窗未打开时给后台 ChatClient 绑定默认高危确认窗，
+            // 如实显示目标目录，且超时自动撤销关闭残留窗。
+            if (cc.ConfirmReceive == null)
+            {
+                cc.ConfirmReceive = delegate(string fileName, long fileSize)
+                {
+                    if (disposed) return false;
+                    string targetDir = string.IsNullOrEmpty(cc.PendingReceiveDir) ? cc.ReceiveDir : cc.PendingReceiveDir;
+                    using (ManualResetEventSlim done = new ManualResetEventSlim(false))
+                    {
+                        bool allow = false;
+                        int timedOut = 0;
+                        object dlgLk = new object();
+                        ReceiveConfirmWindow activeDlg = null;
+                        try
+                        {
+                            Dispatcher.BeginInvoke((Action)delegate
+                            {
+                                if (disposed || Interlocked.CompareExchange(ref timedOut, 0, 0) != 0)
+                                {
+                                    try { done.Set(); } catch (Exception) { }
+                                    return;
+                                }
+                                try
+                                {
+                                    ReceiveConfirmWindow dlg = new ReceiveConfirmWindow(
+                                        fileName, ChatFiles.FormatSize(fileSize), targetDir);
+                                    try { dlg.Owner = this; } catch (Exception) { }
+                                    lock (dlgLk) { activeDlg = dlg; }
+                                    if (Interlocked.CompareExchange(ref timedOut, 0, 0) == 0)
+                                    {
+                                        allow = (dlg.ShowDialog() == true)
+                                            && Interlocked.CompareExchange(ref timedOut, 0, 0) == 0;
+                                    }
+                                }
+                                catch (Exception) { allow = false; }
+                                finally
+                                {
+                                    lock (dlgLk) { activeDlg = null; }
+                                    try { done.Set(); } catch (Exception) { }
+                                }
+                            });
+                            if (!done.Wait(28000))
+                            {
+                                Interlocked.Exchange(ref timedOut, 1);
+                                ReceiveConfirmWindow d;
+                                lock (dlgLk) { d = activeDlg; }
+                                if (d != null)
+                                {
+                                    Dispatcher.BeginInvoke((Action)delegate
+                                    {
+                                        try { d.DialogResult = false; d.Close(); } catch (Exception) { }
+                                    });
+                                }
+                                return false;
+                            }
+                            return allow && Interlocked.CompareExchange(ref timedOut, 0, 0) == 0;
+                        }
+                        catch (Exception) { return false; }
+                    }
+                };
+            }
             // 拖拽传输进度：只对本次拖拽产生的 id / 本次拉取生效。
             // 聊天窗自己的发送/接收事件不经过这里，不会误弹 HUD。
             cc.SendProgress += delegate(int id, string name, int pct)
@@ -2841,14 +3198,30 @@ namespace NewLanVncViewer
                     // 控制端 UI 线程的 DoDragDrop 就退不出，远端输入又被 dropPending 锁住。
                     // 只拉"顶层项"：files 是展开后的每个文件，直接发会被逐个发回、桌面散一堆。
                     List<string> tops = new List<string>();
+                    List<bool> topDirs = new List<bool>();
                     for (int i = 0; i < files.Length; i++)
                     {
                         string rel = (files[i] ?? "").TrimEnd('\\', '/');
                         if (rel.IndexOf('\\') < 0 && rel.IndexOf('/') < 0 && i < full.Length)
-                            tops.Add(full[i]);
+                        {
+                            if (!string.IsNullOrEmpty(full[i]))
+                            {
+                                tops.Add(full[i]);
+                                topDirs.Add(dirs != null && i < dirs.Length && dirs[i]);
+                            }
+                        }
                     }
-                    tops.RemoveAll(delegate(string s) { return string.IsNullOrEmpty(s); });
-                    if (tops.Count == 0) tops.AddRange(full);
+                    if (tops.Count == 0)
+                    {
+                        for (int i = 0; i < full.Length; i++)
+                        {
+                            if (!string.IsNullOrEmpty(full[i]))
+                            {
+                                tops.Add(full[i]);
+                                topDirs.Add(dirs != null && i < dirs.Length && dirs[i]);
+                            }
+                        }
+                    }
                     int want = tops.Count;
                     ResetTransferState();
                     // 记录本次请求期望的顶层项：单文件按"名字 + 大小"、目录按打包后的
@@ -2883,7 +3256,9 @@ namespace NewLanVncViewer
                     ShowTransfer("正在从远端拉取 · 等待远端准备…", 0, true);
                     notice = "正在从远端拉取 " + want + " 项…（完成后可拖出或 Ctrl+V）";
                     noticeUntil = DateTime.Now.AddSeconds(20);
-                    Task.Run((Action)delegate { cc.SendPullFiles(tops.ToArray()); });
+                    string[] topsArr = tops.ToArray();
+                    bool[] topDirsArr = topDirs.ToArray();
+                    Task.Run((Action)delegate { cc.SendPullFiles(topsArr, topDirsArr); });
                 });
             };
             // 聊天通道收到的文件：如果是本次反向拖拽拉取的，计数到齐后放剪贴板
@@ -2907,24 +3282,28 @@ namespace NewLanVncViewer
                     }
                     // 顶层项都到齐了，接下来是本地解压/准备拖出，没有字节进度。
                     int want = dragPullWanted;
+                    int myPullGen = dragPullGen;
                     dragPullWanted = 0;
                     pullDeadline = DateTime.MinValue;
                     pullExpectedNames.Clear();
                     pullExpectedSizes.Clear();
                     pullExpectedZipPrefixes.Clear();
                     pullCurrentName = "";
-                    ShowTransfer(string.Format("已拉取 {0} 项，正在解压/准备拖出…", want), 100, true);
+                    try { cc.ClearPullPermits(); } catch (Exception) { }
+                    ShowTransfer(string.Format("已拉取 {0} 项，正在安全解压/准备拖出…", want), 100, true);
                     string[] local = dragPullPaths.ToArray();
                     dragPullPaths.Clear();
                     // 解压放后台：ZipFile 在 UI 线程解大文件夹会把界面冻住，
-                    // 这正是"过边界卡一下"的一部分。
+                    // P1-05 + R3-01-1~4: 逐条目校验路径穿越、总大小、高危确认单飞、唯一解压目录及逐文件 MOTW！
                     Task.Run((Action)delegate
                     {
                         List<string> show = new List<string>();
+                        string lastZipErr = null;
                         string pullRoot = Path.Combine(Path.GetTempPath(), "NewLanVncPull",
-                            DateTime.Now.ToString("yyyyMMdd_HHmmss_fff"));
+                            DateTime.Now.ToString("yyyyMMdd_HHmmss_fff") + "_" + Guid.NewGuid().ToString("N").Substring(0, 6));
                         foreach (string p in local)
                         {
+                            if (disposed || myPullGen != dragPullGen) break;
                             try
                             {
                                 string nm = Path.GetFileName(p);
@@ -2936,9 +3315,15 @@ namespace NewLanVncViewer
                                     string baseName;
                                     bool includeBase;
                                     ParsePullZipName(nm, out baseName, out includeBase);
-                                    if (string.IsNullOrEmpty(baseName)) baseName = "folder";
-                                    string dir = Path.Combine(pullRoot, baseName);
-                                    System.IO.Compression.ZipFile.ExtractToDirectory(p, dir);
+                                    baseName = ChatFiles.SafeName(string.IsNullOrEmpty(baseName) ? "folder" : baseName);
+                                    // R3-01-4: 同批次多个同名目录必须分配唯一目标目录，绝不共用或互相回滚误删
+                                    string dir = UniqueSubDir(pullRoot, baseName);
+                                    string zipErr;
+                                    if (!ExtractPullZipSafely(p, dir, myPullGen, out zipErr))
+                                    {
+                                        if (!string.IsNullOrEmpty(zipErr)) lastZipErr = zipErr;
+                                        continue;
+                                    }
                                     // 只有"zip 含根目录"的旧格式才剥一层；
                                     // 新格式 b0 已经对应源目录内容，再剥会把父子同名少一层（F12）。
                                     string inner = Path.Combine(dir, baseName);
@@ -2949,9 +3334,27 @@ namespace NewLanVncViewer
                                 }
                                 else show.Add(p);
                             }
-                            catch (Exception) { show.Add(p); }
+                            catch (Exception ex) { lastZipErr = ex.Message; }
                         }
+                        if (disposed || myPullGen != dragPullGen) return;
                         string[] final = show.ToArray();
+                        if (final.Length == 0)
+                        {
+                            string failMsg = string.IsNullOrEmpty(lastZipErr) ? "远端压缩包未通过安全校验或已取消" : lastZipErr;
+                            try
+                            {
+                                Dispatcher.BeginInvoke((Action)delegate
+                                {
+                                    if (disposed) return;
+                                    notice = "拉取未完成：" + failMsg;
+                                    noticeUntil = DateTime.Now.AddSeconds(8);
+                                    ShowTransfer("拉取未完成：" + failMsg, 0, false);
+                                    HideTransferSoon(4000);
+                                });
+                            }
+                            catch (Exception) { }
+                            return;
+                        }
                         try
                         {
                             Dispatcher.BeginInvoke((Action)delegate
@@ -3016,9 +3419,6 @@ namespace NewLanVncViewer
                 Dispatcher.BeginInvoke((Action)delegate
                 {
                     if (disposed) return;
-                    dropPending = false;
-                    notice = result == 0 ? "已在远端放置文件" : "远端放置失败：" + msg;
-                    noticeUntil = DateTime.Now.AddSeconds(6);
                     OnForwardDropResult(id, result, msg);
                 });
             };
@@ -3050,18 +3450,19 @@ namespace NewLanVncViewer
                     }
                     else if (dragSendActive)
                     {
-                        dragSendActive = false;
-                        ShowTransfer("传输通道已断开，发送中断", 0, false);
-                        HideTransferSoon(5000);
+                        OnForwardDisconnected();
                     }
                 });
             };
             notice = "聊天通道已连接";
             noticeUntil = DateTime.Now.AddSeconds(3);
+            return cc;
         }
 
         void SendSas()
         {
+            // UI-01: 副屏只读模式与标准明文 VNC 严禁发送 Ctrl+Alt+Del。
+            if (subscreen || client.Plain) return;
             string host = client.Host;
             int port = client.Port;
             string password = client.Password;
@@ -3200,10 +3601,16 @@ namespace NewLanVncViewer
         {
             HideTransferNow();
             dragSendIds.Clear();
+            dragDropExpectedIds.Clear();
+            dragSendBytesCountedIds.Clear();
             dragSendSizes.Clear();
+            dragItemStates.Clear();
+            dragItemErrors.Clear();
             dragSendTotalItems = 0;
             dragSendFinishedItems = 0;
             dragSendFailedItems = 0;
+            dragDropExpectedCount = 0;
+            dragDropRegisteredCount = 0;
             dragSendTotalBytes = 0;
             dragSendCompletedBytes = 0;
             dragSendCurrentId = -1;
@@ -3211,8 +3618,6 @@ namespace NewLanVncViewer
             dragSendCurrentName = "";
             dragSendActive = false;
             dragSendWaitDrop = false;
-            dragDropResult = 255;
-            dragDropMsg = "";
             dragDropTimedOut = false;
             dragPullWanted = 0;
             dragPullPaths.Clear();
@@ -3239,6 +3644,7 @@ namespace NewLanVncViewer
             ResetTransferState();
             dragSendActive = true;
             dragSendWaitDrop = willDrop;
+            dragDropExpectedCount = willDrop ? singleFiles.Count : 0;
             dragSendTotalItems = singleFiles.Count + dirFiles.Count;
             long total = 0;
             foreach (string f in singleFiles) total += SafeFileSize(f);
@@ -3248,14 +3654,19 @@ namespace NewLanVncViewer
         }
 
         /// <summary>发送线程启动前由 SendFiles 回调，必须在 UI 线程登记 id。</summary>
-        void RegisterForwardIds(int[] ids, List<string> paths)
+        void RegisterForwardIds(int[] ids, List<string> paths, bool expectsDrop)
         {
             if (disposed || !dragSendActive || ids == null || paths == null) return;
             int n = Math.Min(ids.Length, paths.Count);
             for (int i = 0; i < n; i++)
             {
-                dragSendIds.Add(ids[i]);
-                dragSendSizes[ids[i]] = SafeFileSize(paths[i]);
+                int id = ids[i];
+                dragSendIds.Add(id);
+                dragSendSizes[id] = SafeFileSize(paths[i]);
+                if (!dragItemStates.ContainsKey(id))
+                    dragItemStates[id] = ForwardItemState.Pending;
+                if (expectsDrop && dragDropExpectedIds.Add(id))
+                    dragDropRegisteredCount++;
             }
             UpdateForwardHud(true);
         }
@@ -3299,131 +3710,365 @@ namespace NewLanVncViewer
         void OnForwardSendDone(int id)
         {
             if (!dragSendActive || !dragSendIds.Contains(id)) return;
-            long sz;
-            dragSendSizes.TryGetValue(id, out sz);
-            dragSendCompletedBytes += sz;
-            dragSendFinishedItems++;
+            if (dragSendBytesCountedIds.Add(id))
+            {
+                long sz;
+                dragSendSizes.TryGetValue(id, out sz);
+                dragSendCompletedBytes += sz;
+            }
             if (dragSendCurrentId == id)
             {
                 dragSendCurrentId = -1;
                 dragSendCurrentPct = 0;
                 dragSendCurrentName = "";
             }
-            if (dragSendFinishedItems >= dragSendTotalItems) FinishForwardTransfer();
-            else UpdateForwardHud(true);
+            ForwardItemState cur;
+            if (!dragItemStates.TryGetValue(id, out cur) || cur == ForwardItemState.Pending)
+            {
+                if (dragDropExpectedIds.Contains(id))
+                {
+                    dragItemStates[id] = dragDropTimedOut
+                        ? ForwardItemState.Unconfirmed
+                        : ForwardItemState.SentWaitDrop;
+                    if (!dragDropTimedOut && dropPending)
+                        dropPendingUntil = DateTime.Now.AddSeconds(35);
+                }
+                else
+                {
+                    dragItemStates[id] = ForwardItemState.Succeeded;
+                }
+            }
+            EvaluateForwardBatch(false, null);
         }
 
         void OnForwardSendFailed(int id, string name, string message)
         {
             if (!dragSendActive || !dragSendIds.Contains(id)) return;
-            dragSendFinishedItems++;
-            dragSendFailedItems++;
             if (dragSendCurrentId == id)
             {
                 dragSendCurrentId = -1;
                 dragSendCurrentPct = 0;
                 dragSendCurrentName = "";
             }
-            if (dragSendFinishedItems >= dragSendTotalItems)
+            ForwardItemState cur;
+            if (!dragItemStates.TryGetValue(id, out cur) ||
+                cur == ForwardItemState.Pending || cur == ForwardItemState.SentWaitDrop)
             {
-                FinishForwardTransfer();
+                dragItemStates[id] = ForwardItemState.Failed;
+                dragItemErrors[id] = string.IsNullOrEmpty(message) ? "发送失败" : (name + " - " + message);
             }
-            else
-            {
-                ShowTransfer("发送失败：" + name + " - " + message, 0, false);
-                HideTransferSoon(4000);
-            }
+            EvaluateForwardBatch(false, "发送失败：" + name + " - " + message);
         }
 
         void OnForwardSendRejected(int id, string name, string message)
         {
-            if (!dragSendIds.Contains(id)) return;
-            dragSendFailedItems++;
-            ShowTransfer("对方保存失败：" + name + " - " + message, 100, false);
-            HideTransferSoon(5000);
-        }
-
-        /// <summary>聊天窗取消发送时，远控窗的进度 HUD 和输入锁也要同步收掉（F6）。</summary>
-        void OnForwardSendCancelled(int id, string name)
-        {
             if (!dragSendActive || !dragSendIds.Contains(id)) return;
-            dragSendFinishedItems++;
             if (dragSendCurrentId == id)
             {
                 dragSendCurrentId = -1;
                 dragSendCurrentPct = 0;
                 dragSendCurrentName = "";
             }
-            bool wasDrop = dragSendWaitDrop;
-            dragSendWaitDrop = false;
-            if (wasDrop && dropPending)
+            dragItemStates[id] = ForwardItemState.Failed;
+            dragItemErrors[id] = string.IsNullOrEmpty(message) ? "对方保存失败" : (name + " - " + message);
+            EvaluateForwardBatch(false, "对方保存失败：" + name + " - " + message);
+        }
+
+        /// <summary>聊天窗取消发送时，远控窗的进度 HUD 和输入锁也要同步按 ID 收口（F6）。</summary>
+        void OnForwardSendCancelled(int id, string name)
+        {
+            if (!dragSendActive || !dragSendIds.Contains(id)) return;
+            if (dragSendCurrentId == id)
             {
-                // 单文件拖放还在等远端 0x28：取消后立即恢复输入，不必干等 35 秒。
-                dropPending = false;
-                dropPendingUntil = DateTime.MinValue;
-                try { image.ReleaseMouseCapture(); } catch (Exception) { }
-                notice = "已取消发送，恢复输入";
-                noticeUntil = DateTime.Now.AddSeconds(4);
+                dragSendCurrentId = -1;
+                dragSendCurrentPct = 0;
+                dragSendCurrentName = "";
             }
-            ShowTransfer("发送已取消：" + name, 0, false);
-            if (dragSendFinishedItems >= dragSendTotalItems)
-            {
-                dragSendActive = false;
-                HideTransferSoon(2000);
-            }
-            else HideTransferSoon(4000);
+            dragItemStates[id] = ForwardItemState.Cancelled;
+            EvaluateForwardBatch(true, "发送已取消：" + name);
         }
 
         void OnForwardDropResult(int id, byte result, string message)
         {
-            if (!dragSendIds.Contains(id)) return;
-            dragDropResult = result;
-            dragDropMsg = message == null ? "" : message;
-            if (dragSendFinishedItems >= dragSendTotalItems) FinishForwardDrop();
-            else ShowTransfer("已发送，等待远端放置…", 100, true);
-        }
-
-        void FinishForwardTransfer()
-        {
-            if (dragSendWaitDrop)
+            if (!dragSendActive || !dragDropExpectedIds.Contains(id))
             {
-                if (dragDropResult == 255)
+                // 非当前批次的 0x28 回执（例如聊天窗发送）：只在不处于批次等待时才更新提示。
+                if (!dragSendActive)
                 {
-                    if (dragDropTimedOut)
+                    if (dropPending)
                     {
-                        ShowTransfer("发送完成，但远端放置结果超时", 100, false);
-                        dragSendActive = false;
-                        HideTransferSoon(5000);
-                        return;
+                        dropPending = false;
+                        dropPendingUntil = DateTime.MinValue;
+                        UpdateCursorOverlay();
                     }
-                    ShowTransfer("已发送，等待远端放置…", 100, true);
-                    return;
+                    notice = result == 0 ? "已在远端放置文件" : "远端放置失败：" + message;
+                    noticeUntil = DateTime.Now.AddSeconds(6);
                 }
-                FinishForwardDrop();
                 return;
             }
-            string text = dragSendFailedItems > 0
-                ? string.Format("发送完成：{0} 项成功，{1} 项失败",
-                    dragSendTotalItems - dragSendFailedItems, dragSendFailedItems)
-                : string.Format("已发送到远端（{0} 项）", dragSendTotalItems);
-            ShowTransfer(text, 100, false);
-            dragSendActive = false;
-            HideTransferSoon(dragSendFailedItems > 0 ? 5000 : 2000);
+            dragItemStates[id] = result == 0 ? ForwardItemState.Succeeded : ForwardItemState.Failed;
+            if (result != 0)
+                dragItemErrors[id] = string.IsNullOrEmpty(message) ? "远端放置失败" : message;
+            if (dropPending)
+                dropPendingUntil = DateTime.Now.AddSeconds(35);
+            EvaluateForwardBatch(false, null);
         }
 
-        void FinishForwardDrop()
+        void OnForwardDropTimeout()
         {
-            if (dragDropResult == 0)
+            // 远端目标弹了确认框或拖放卡住：先恢复输入，避免一直锁着键鼠。
+            dropPending = false;
+            dropPendingUntil = DateTime.MinValue;
+            UpdateCursorOverlay();
+            notice = "远端放置超时，已恢复输入";
+            noticeUntil = DateTime.Now.AddSeconds(4);
+            if (!dragSendActive || !dragSendWaitDrop || dragDropTimedOut) return;
+            dragDropTimedOut = true;
+            foreach (int id in dragDropExpectedIds)
             {
-                ShowTransfer("已放到远端", 100, false);
-                HideTransferSoon(2000);
+                ForwardItemState st;
+                if (dragItemStates.TryGetValue(id, out st) && st == ForwardItemState.SentWaitDrop)
+                    dragItemStates[id] = ForwardItemState.Unconfirmed;
             }
-            else
+            EvaluateForwardBatch(false, null);
+        }
+
+        void OnForwardDisconnected()
+        {
+            dropPending = false;
+            dropPendingUntil = DateTime.MinValue;
+            UpdateCursorOverlay();
+            if (!dragSendActive) return;
+            foreach (int id in dragSendIds)
             {
-                ShowTransfer("远端放置失败：" + dragDropMsg, 100, false);
-                HideTransferSoon(5000);
+                ForwardItemState st;
+                if (!dragItemStates.TryGetValue(id, out st) || st == ForwardItemState.Pending)
+                {
+                    dragItemStates[id] = ForwardItemState.Failed;
+                    if (!dragItemErrors.ContainsKey(id)) dragItemErrors[id] = "传输通道已断开";
+                }
+                else if (st == ForwardItemState.SentWaitDrop)
+                {
+                    dragItemStates[id] = ForwardItemState.Unconfirmed;
+                }
             }
             dragSendActive = false;
+            string summary = FormatForwardBatchSummary("传输通道已断开");
+            ShowTransfer(summary, 0, false);
+            HideTransferSoon(5000);
+        }
+
+        void EvaluateForwardBatch(bool cancelledEvent, string interimNotice)
+        {
+            if (!dragSendActive) return;
+            int stillSending = 0;
+            int waitingDrop = 0;
+            int succeeded = 0;
+            int failed = 0;
+            int cancelled = 0;
+            int unconfirmed = 0;
+            int resolvedDrop = 0;
+            int pendingDrop = Math.Max(0, dragDropExpectedCount - dragDropRegisteredCount);
+
+            foreach (KeyValuePair<int, ForwardItemState> kv in dragItemStates)
+            {
+                bool isDropItem = dragDropExpectedIds.Contains(kv.Key);
+                switch (kv.Value)
+                {
+                    case ForwardItemState.Pending:
+                        stillSending++;
+                        if (isDropItem) pendingDrop++;
+                        break;
+                    case ForwardItemState.SentWaitDrop:
+                        waitingDrop++;
+                        if (isDropItem) pendingDrop++;
+                        break;
+                    case ForwardItemState.Succeeded:
+                        succeeded++;
+                        if (isDropItem) resolvedDrop++;
+                        break;
+                    case ForwardItemState.Failed:
+                        failed++;
+                        if (isDropItem) resolvedDrop++;
+                        break;
+                    case ForwardItemState.Cancelled:
+                        cancelled++;
+                        if (isDropItem) resolvedDrop++;
+                        break;
+                    case ForwardItemState.Unconfirmed:
+                        unconfirmed++;
+                        if (isDropItem) resolvedDrop++;
+                        break;
+                }
+            }
+
+            int unregistered = Math.Max(0, dragSendTotalItems - dragItemStates.Count);
+            stillSending += unregistered;
+            dragSendFinishedItems = Math.Max(0, dragSendTotalItems - stillSending);
+            dragSendFailedItems = failed;
+
+            // 只有全部待放置散文件都拿到明确结果（成功/失败/取消/超时未确认）后，才解锁键鼠输入。
+            if (dropPending && dragSendWaitDrop && pendingDrop == 0)
+            {
+                dropPending = false;
+                dropPendingUntil = DateTime.MinValue;
+                try { if (image != null) image.ReleaseMouseCapture(); } catch (Exception) { }
+                UpdateCursorOverlay();
+                if (cancelledEvent)
+                {
+                    notice = "已取消发送，恢复输入";
+                    noticeUntil = DateTime.Now.AddSeconds(4);
+                }
+            }
+
+            if (stillSending > 0)
+            {
+                if (!string.IsNullOrEmpty(interimNotice))
+                {
+                    ShowTransfer(interimNotice, 0, false);
+                    HideTransferSoon(4000);
+                }
+                else
+                {
+                    UpdateForwardHud(true);
+                }
+                return;
+            }
+
+            if (waitingDrop > 0)
+            {
+                string waitText = dragDropExpectedCount > 1
+                    ? string.Format("已发送，等待远端放置确认…（{0}/{1}）", resolvedDrop, dragDropExpectedCount)
+                    : "已发送，等待远端放置…";
+                ShowTransfer(waitText, 100, true);
+                return;
+            }
+
+            dragSendActive = false;
+            if (dropPending)
+            {
+                dropPending = false;
+                dropPendingUntil = DateTime.MinValue;
+                UpdateCursorOverlay();
+            }
+            string summary = FormatForwardBatchSummary(null);
+            bool allOk = failed == 0 && unconfirmed == 0 && cancelled == 0;
+            ShowTransfer(summary, allOk ? 100 : (unconfirmed > 0 || succeeded > 0 ? 100 : 0), false);
+            notice = summary;
+            noticeUntil = DateTime.Now.AddSeconds(allOk ? 5 : 6);
+            HideTransferSoon(allOk ? 2000 : 5000);
+        }
+
+        string FormatForwardBatchSummary(string disconnectPrefix)
+        {
+            int succeeded = 0, failed = 0, cancelled = 0, unconfirmed = 0;
+            string firstError = "";
+            foreach (KeyValuePair<int, ForwardItemState> kv in dragItemStates)
+            {
+                switch (kv.Value)
+                {
+                    case ForwardItemState.Succeeded: succeeded++; break;
+                    case ForwardItemState.Failed:
+                        failed++;
+                        if (string.IsNullOrEmpty(firstError))
+                        {
+                            string e;
+                            if (dragItemErrors.TryGetValue(kv.Key, out e) && !string.IsNullOrEmpty(e))
+                                firstError = e;
+                        }
+                        break;
+                    case ForwardItemState.Cancelled: cancelled++; break;
+                    case ForwardItemState.Unconfirmed: unconfirmed++; break;
+                }
+            }
+            int unaccounted = Math.Max(0, dragSendTotalItems - (succeeded + failed + cancelled + unconfirmed));
+            if (unaccounted > 0)
+            {
+                if (!string.IsNullOrEmpty(disconnectPrefix)) failed += unaccounted;
+                else unconfirmed += unaccounted;
+            }
+
+            if (string.IsNullOrEmpty(disconnectPrefix) && failed == 0 && unconfirmed == 0 && cancelled == 0)
+            {
+                if (dragSendWaitDrop)
+                    return dragSendTotalItems == 1
+                        ? "已放到远端"
+                        : string.Format("已放到远端（{0} 项）", succeeded);
+                return string.Format("已发送到远端（{0} 项）", succeeded);
+            }
+
+            if (string.IsNullOrEmpty(disconnectPrefix) && dragSendTotalItems == 1)
+            {
+                if (failed == 1) return string.IsNullOrEmpty(firstError) ? "远端放置失败" : "远端放置失败：" + firstError;
+                if (unconfirmed == 1) return "发送完成，但远端放置未确认（超时）";
+                if (cancelled == 1) return "发送已取消";
+            }
+
+            List<string> parts = new List<string>();
+            if (succeeded > 0) parts.Add(succeeded + " 项成功");
+            if (failed > 0) parts.Add(failed + " 项失败");
+            if (unconfirmed > 0) parts.Add(unconfirmed + " 项未确认");
+            if (cancelled > 0) parts.Add(cancelled + " 项已取消");
+            string head = !string.IsNullOrEmpty(disconnectPrefix)
+                ? disconnectPrefix + "："
+                : (dragSendWaitDrop ? "批量拖放完成：" : "发送完成：");
+            string summary = head + (parts.Count > 0 ? string.Join("，", parts) : "未完成");
+            if (failed > 0 && !string.IsNullOrEmpty(firstError))
+                summary += "（" + firstError + "）";
+            return summary;
+        }
+
+        /// <summary>自检：批量双文件拖放时，首项回执不得提前解锁，末项未确认/失败不得误报整批成功。</summary>
+        internal string DebugTestBatchDropStateMachine()
+        {
+            try
+            {
+                var two = new List<string> { "a.txt", "b.txt" };
+                var none = new List<string>();
+                BeginForwardTransfer(two, none, true);
+                dropPending = true;
+                dropPendingUntil = DateTime.Now.AddSeconds(35);
+                RegisterForwardIds(new int[] { 101, 102 }, two, true);
+
+                OnForwardSendDone(101);
+                OnForwardDropResult(101, 0, "");
+                if (!dropPending) return "unlocked early after first drop result";
+                if (!dragSendActive) return "batch ended early after first file";
+
+                OnForwardSendDone(102);
+                if (!dropPending) return "unlocked before second drop confirmation";
+                if (!dragSendActive) return "batch falsely reported success before second drop confirmation";
+
+                OnForwardDropResult(102, 1, "目标拒绝");
+                if (dropPending) return "still locked after all drop results received";
+                if (dragSendActive) return "batch still active after all results";
+                if (transferText == null || transferText.Text.IndexOf("1 项成功", StringComparison.Ordinal) < 0 ||
+                    transferText.Text.IndexOf("1 项失败", StringComparison.Ordinal) < 0)
+                    return "wrong mixed summary: " + (transferText == null ? "null" : transferText.Text);
+
+                BeginForwardTransfer(two, none, true);
+                dropPending = true;
+                dropPendingUntil = DateTime.Now.AddSeconds(35);
+                RegisterForwardIds(new int[] { 201, 202 }, two, true);
+                OnForwardSendDone(201);
+                OnForwardDropResult(201, 0, "");
+                OnForwardSendDone(202);
+                OnForwardDropTimeout();
+                if (dropPending) return "still locked after timeout";
+                if (dragSendActive) return "batch still active after timeout with all sends done";
+                if (transferText == null || transferText.Text.IndexOf("1 项成功", StringComparison.Ordinal) < 0 ||
+                    transferText.Text.IndexOf("1 项未确认", StringComparison.Ordinal) < 0)
+                    return "wrong timeout summary: " + (transferText == null ? "null" : transferText.Text);
+
+                return "OK";
+            }
+            finally
+            {
+                dropPending = false;
+                dropPendingUntil = DateTime.MinValue;
+                ResetTransferState();
+                if (transferPanel != null) transferPanel.Visibility = Visibility.Collapsed;
+            }
         }
 
         /// <summary>
@@ -3457,6 +4102,239 @@ namespace NewLanVncViewer
                 return true;
             }
             return false;
+        }
+
+        static string UniqueSubDir(string parentDir, string baseName)
+        {
+            string candidate = Path.Combine(parentDir, baseName);
+            if (!Directory.Exists(candidate) && !File.Exists(candidate)) return candidate;
+            for (int i = 1; i <= 999; i++)
+            {
+                string next = Path.Combine(parentDir, baseName + " (" + i + ")");
+                if (!Directory.Exists(next) && !File.Exists(next)) return next;
+            }
+            return Path.Combine(parentDir, baseName + "_" + Guid.NewGuid().ToString("N").Substring(0, 8));
+        }
+
+        /// <summary>
+        /// P1-05 + R3-01-1~4: 安全解压反向拉取的目录 zip：
+        /// 1) 条目数量上限（5000，与发送端 PackDirectorySafe 严格一致）与累计解压上限（2GB）；
+        /// 2) 逐条目校验路径穿越（Zip Slip）与 NTFS 冒号/控制符；
+        /// 3) 高危条目名称经 SafeName 剥离 RLO/控制符后单飞弹窗确认；
+        /// 4) 目标目录必须为全新目录，异常回滚绝不误删调用前已存在的目录；逐文件写入 MOTW。
+        /// </summary>
+        bool ExtractPullZipSafely(string zipPath, string destDir)
+        {
+            string ignored;
+            return ExtractPullZipSafely(zipPath, destDir, dragPullGen, out ignored);
+        }
+
+        bool ExtractPullZipSafely(string zipPath, string destDir, int expectedPullGen, out string errorMsg)
+        {
+            const int MaxEntries = 5000;
+            const long MaxTotalBytes = 2L * 1024L * 1024L * 1024L;
+            errorMsg = null;
+            bool createdDest = false;
+            string destFull = null;
+            try
+            {
+                destFull = Path.GetFullPath(destDir).TrimEnd('\\', '/');
+                if (Directory.Exists(destFull) || File.Exists(destFull))
+                {
+                    errorMsg = "目标解压目录已存在，已拒绝覆盖";
+                    Log.Write("pull zip rejected: dest already exists " + destFull);
+                    return false;
+                }
+                string destPrefix = destFull + Path.DirectorySeparatorChar;
+                using (System.IO.Compression.ZipArchive archive = System.IO.Compression.ZipFile.OpenRead(zipPath))
+                {
+                    if (archive.Entries.Count > MaxEntries)
+                    {
+                        errorMsg = "文件夹文件数超过 " + MaxEntries + " 个上限";
+                        Log.Write("pull zip rejected: too many entries (" + archive.Entries.Count + ")");
+                        return false;
+                    }
+
+                    long totalDeclared = 0;
+                    List<string> dangerousNames = new List<string>();
+                    long dangerousBytes = 0;
+                    for (int i = 0; i < archive.Entries.Count; i++)
+                    {
+                        System.IO.Compression.ZipArchiveEntry entry = archive.Entries[i];
+                        string rel = (entry.FullName ?? "").Replace('/', '\\');
+                        if (string.IsNullOrEmpty(rel)) continue;
+                        if (rel.IndexOf(':') >= 0 || rel.IndexOf('\0') >= 0)
+                        {
+                            errorMsg = "压缩包内含非法路径字符";
+                            Log.Write("pull zip rejected: illegal path " + rel);
+                            return false;
+                        }
+                        string trimmedRel = rel.TrimStart('\\');
+                        if (trimmedRel != rel)
+                        {
+                            errorMsg = "压缩包内含绝对路径条目";
+                            Log.Write("pull zip rejected: rooted entry " + rel);
+                            return false;
+                        }
+                        string target = Path.GetFullPath(Path.Combine(destFull, rel));
+                        if (!target.StartsWith(destPrefix, StringComparison.OrdinalIgnoreCase) &&
+                            !string.Equals(target, destFull, StringComparison.OrdinalIgnoreCase))
+                        {
+                            errorMsg = "压缩包存在目录穿越风险";
+                            Log.Write("pull zip rejected: zip slip " + rel);
+                            return false;
+                        }
+                        if (string.IsNullOrEmpty(entry.Name) && (rel.EndsWith("\\") || rel.EndsWith("/")))
+                            continue;
+
+                        long declLen = entry.Length;
+                        if (declLen < 0 || declLen > MaxTotalBytes || totalDeclared + declLen > MaxTotalBytes)
+                        {
+                            errorMsg = "压缩包解压总大小超过 2GB 上限";
+                            Log.Write("pull zip rejected: uncompressed size limit exceeded");
+                            return false;
+                        }
+                        totalDeclared += declLen;
+
+                        if (ChatFiles.NeedsConfirm(entry.Name, 0))
+                        {
+                            // R3-01-3: 经 SafeName 剥离 RLO/双向控制符后再展示给用户确认，防止视觉伪装成 .pdf
+                            dangerousNames.Add(ChatFiles.SafeName(entry.Name));
+                            dangerousBytes += declLen;
+                        }
+                    }
+
+                    if (dangerousNames.Count > 0)
+                    {
+                        int showCount = Math.Min(5, dangerousNames.Count);
+                        string sample = string.Join(", ", dangerousNames.GetRange(0, showCount).ToArray());
+                        if (dangerousNames.Count > showCount)
+                            sample += " 等共 " + dangerousNames.Count + " 个可执行/脚本文件";
+                        string promptName = ChatFiles.SafeName(Path.GetFileName(destFull)) + " 内含高危文件：" + sample;
+                        if (!ConfirmZipDangerous(promptName, dangerousBytes, destFull, expectedPullGen))
+                        {
+                            errorMsg = "用户拒绝或已取消高危压缩包解压";
+                            Log.Write("pull zip rejected by user: " + promptName);
+                            return false;
+                        }
+                    }
+
+                    Directory.CreateDirectory(destFull);
+                    createdDest = true;
+                    long actualTotal = 0;
+                    byte[] copyBuf = new byte[65536];
+                    for (int i = 0; i < archive.Entries.Count; i++)
+                    {
+                        System.IO.Compression.ZipArchiveEntry entry = archive.Entries[i];
+                        string rel = (entry.FullName ?? "").Replace('/', '\\');
+                        if (string.IsNullOrEmpty(rel)) continue;
+                        string target = Path.GetFullPath(Path.Combine(destFull, rel));
+                        if (string.IsNullOrEmpty(entry.Name) && (rel.EndsWith("\\") || rel.EndsWith("/")))
+                        {
+                            Directory.CreateDirectory(target);
+                            continue;
+                        }
+                        string parent = Path.GetDirectoryName(target);
+                        if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
+                        using (Stream src = entry.Open())
+                        using (FileStream dst = new FileStream(target, FileMode.Create, FileAccess.Write, FileShare.None))
+                        {
+                            int n;
+                            while ((n = src.Read(copyBuf, 0, copyBuf.Length)) > 0)
+                            {
+                                actualTotal += n;
+                                if (actualTotal > MaxTotalBytes)
+                                    throw new IOException("解压实际字节数超出上限");
+                                dst.Write(copyBuf, 0, n);
+                            }
+                        }
+                        ChatFiles.ApplyMarkOfTheWeb(target);
+                    }
+                }
+                return true;
+            }
+            catch (Exception e)
+            {
+                errorMsg = "压缩包解压失败：" + e.Message;
+                Log.Write("pull zip extract failed: " + e.Message);
+                // R3-01-4: 仅清理本次新创建的目录，绝不删除调用前已存在的目录
+                if (createdDest && !string.IsNullOrEmpty(destFull))
+                {
+                    try { if (Directory.Exists(destFull)) Directory.Delete(destFull, true); } catch (Exception) { }
+                }
+                return false;
+            }
+        }
+
+        bool ConfirmZipDangerous(string summaryName, long totalBytes, string destDir, int expectedPullGen)
+        {
+            if (disposed || expectedPullGen != dragPullGen) return false;
+            // R3-01-1: 严格单飞保护，禁止重复 DragOutFiles 并发弹出无界嵌套模态确认框
+            if (Interlocked.CompareExchange(ref zipConfirmActive, 1, 0) != 0)
+            {
+                Log.Write("pull zip confirm rejected: concurrent confirmation already active");
+                return false;
+            }
+            try
+            {
+                using (ManualResetEventSlim done = new ManualResetEventSlim(false))
+                {
+                    bool allow = false;
+                    int timedOut = 0;
+                    object dlgLk = new object();
+                    ReceiveConfirmWindow activeDlg = null;
+                    try
+                    {
+                        Dispatcher.BeginInvoke((Action)delegate
+                        {
+                            if (disposed || expectedPullGen != dragPullGen || Interlocked.CompareExchange(ref timedOut, 0, 0) != 0)
+                            {
+                                try { done.Set(); } catch (Exception) { }
+                                return;
+                            }
+                            try
+                            {
+                                ReceiveConfirmWindow dlg = new ReceiveConfirmWindow(
+                                    summaryName, ChatFiles.FormatSize(totalBytes), destDir);
+                                try { dlg.Owner = this; } catch (Exception) { }
+                                lock (dlgLk) { activeDlg = dlg; }
+                                if (Interlocked.CompareExchange(ref timedOut, 0, 0) == 0 && expectedPullGen == dragPullGen)
+                                {
+                                    allow = (dlg.ShowDialog() == true)
+                                        && Interlocked.CompareExchange(ref timedOut, 0, 0) == 0
+                                        && expectedPullGen == dragPullGen;
+                                }
+                            }
+                            catch (Exception) { allow = false; }
+                            finally
+                            {
+                                lock (dlgLk) { activeDlg = null; }
+                                try { done.Set(); } catch (Exception) { }
+                            }
+                        });
+                        if (!done.Wait(28000))
+                        {
+                            Interlocked.Exchange(ref timedOut, 1);
+                            ReceiveConfirmWindow d;
+                            lock (dlgLk) { d = activeDlg; }
+                            if (d != null)
+                            {
+                                Dispatcher.BeginInvoke((Action)delegate
+                                {
+                                    try { d.DialogResult = false; d.Close(); } catch (Exception) { }
+                                });
+                            }
+                            return false;
+                        }
+                        return allow && Interlocked.CompareExchange(ref timedOut, 0, 0) == 0 && expectedPullGen == dragPullGen;
+                    }
+                    catch (Exception) { return false; }
+                }
+            }
+            finally
+            {
+                Interlocked.Exchange(ref zipConfirmActive, 0);
+            }
         }
 
         /// <summary>
@@ -3558,64 +4436,92 @@ namespace NewLanVncViewer
         /// <summary>拖到远程画面：按落点坐标发文件，由被控端执行模拟拖放。</summary>
         void SendDropped(string[] files, int x, int y)
         {
+            if (subscreen || client.Plain) return;
             if (files == null || files.Length == 0) return;
             List<string> singleFiles = new List<string>();
-            List<string> dirFiles = new List<string>();
-            List<string> dirRels = new List<string>();
-            List<string> dirMk = new List<string>();
+            List<string> topDirs = new List<string>();
             foreach (string f in files)
             {
+                if (string.IsNullOrEmpty(f)) continue;
                 if (File.Exists(f)) { singleFiles.Add(f); continue; }
-                if (Directory.Exists(f))
-                {
-                    // 递归收集：相对路径带根目录名，远端按目录树落盘
-                    string root = Path.GetFileName(f.TrimEnd('\\', '/'));
-                    if (string.IsNullOrEmpty(root)) root = "folder";
-                    CollectFiles(f, root, dirFiles, dirRels, dirMk);
-                }
+                if (Directory.Exists(f)) topDirs.Add(f);
             }
-            // 空文件夹也要能拖过去：只发文件会把所有空目录（含顶层空目录）漏掉（F7）。
-            if (singleFiles.Count == 0 && dirFiles.Count == 0 && dirMk.Count == 0) return;
+            if (singleFiles.Count == 0 && topDirs.Count == 0) return;
             // 只有单文件会"模拟远端拖放"并回 0x28，才需要暂停鼠标；
             // 文件夹走相对路径直接落桌面，不会回结果——绝不能锁输入，
             // 否则拖完文件夹鼠标会一直发不出移动事件（要等 35 秒超时才恢复）。
             bool willDrop = singleFiles.Count > 0;
-            BeginForwardTransfer(singleFiles, dirFiles, willDrop);
             if (willDrop)
             {
                 dropPending = true;
+                UpdateCursorOverlay();
                 // 比远端 IDropSource 的 30 秒多 5 秒：等 0x28 回来再恢复，避免中途移动把落点带偏
                 dropPendingUntil = DateTime.Now.AddSeconds(35);
-                notice = "正在发送到远端光标位置…（期间请勿移动鼠标）";
+                notice = topDirs.Count > 0
+                    ? "正在扫描文件夹并发送到远端…（期间请勿移动鼠标）"
+                    : "正在发送到远端光标位置…（期间请勿移动鼠标）";
             }
             else
             {
-                notice = "正在发送文件夹到远端桌面…";
+                notice = "正在扫描并发送文件夹到远端桌面…";
             }
             noticeUntil = DateTime.Now.AddSeconds(8);
+            // UI-06: 文件夹遍历放到后台线程迭代执行，跳过符号链接/Junction 并限制深度与数量，避免阻塞 UI 或栈溢出。
             Task.Run(delegate
             {
-                ChatClient cc = chatClient;
+                List<string> dirFiles = new List<string>();
+                List<string> dirRels = new List<string>();
+                List<string> dirMk = new List<string>();
+                bool truncated = false;
+                foreach (string d in topDirs)
+                {
+                    string root = Path.GetFileName(d.TrimEnd('\\', '/'));
+                    if (string.IsNullOrEmpty(root)) root = "folder";
+                    bool t;
+                    CollectFiles(d, root, dirFiles, dirRels, dirMk, out t);
+                    if (t) truncated = true;
+                }
+                if (singleFiles.Count == 0 && dirFiles.Count == 0 && dirMk.Count == 0)
+                {
+                    Dispatcher.BeginInvoke((Action)delegate
+                    {
+                        dropPending = false;
+                        notice = "无可发送的文件（符号链接目录已跳过）";
+                        noticeUntil = DateTime.Now.AddSeconds(5);
+                    });
+                    return;
+                }
+                try
+                {
+                    Dispatcher.Invoke((Action)delegate
+                    {
+                        if (!disposed)
+                        {
+                            BeginForwardTransfer(singleFiles, dirFiles, willDrop);
+                            if (truncated)
+                            {
+                                notice = "文件夹超过 5000 文件或 32 层深度上限，已截断发送";
+                                noticeUntil = DateTime.Now.AddSeconds(8);
+                            }
+                        }
+                    });
+                }
+                catch (Exception) { return; }
+
+                string err;
+                ChatClient cc = EnsureChatClientBackground(out err);
                 if (cc == null)
                 {
-                    try { cc = ChatClient.Connect(client.Host, client.Port, client.Password); }
-                    catch (Exception e)
+                    Dispatcher.BeginInvoke((Action)delegate
                     {
-                        Dispatcher.BeginInvoke((Action)delegate
-                        {
-                            notice = "发送失败：" + e.Message;
-                            noticeUntil = DateTime.Now.AddSeconds(8);
-                            dragSendActive = false;
-                            ShowTransfer("发送失败：" + e.Message, 0, false);
-                            HideTransferSoon(5000);
-                        });
-                        return;
-                    }
-                    ChatClient created = cc;
-                    // 必须同步挂上事件再发：否则首个文件可能在 UI 订阅前就发完，
-                    // SendProgress/SendDone 全丢，进度条停住。
-                    try { Dispatcher.Invoke((Action)delegate { AttachChatClient(created); }); }
-                    catch (Exception) { }
+                        notice = "发送失败：" + (err ?? "无法连接通道");
+                        noticeUntil = DateTime.Now.AddSeconds(8);
+                        dropPending = false;
+                        dragSendActive = false;
+                        ShowTransfer("发送失败：" + (err ?? "无法连接通道"), 0, false);
+                        HideTransferSoon(5000);
+                    });
+                    return;
                 }
                 if (disposed) return;
                 try
@@ -3631,7 +4537,7 @@ namespace NewLanVncViewer
                     {
                         cc.SendFiles(singleFiles.ToArray(), x, y, null, delegate(int[] ids)
                         {
-                            try { Dispatcher.Invoke((Action)delegate { RegisterForwardIds(ids, singleFiles); }); }
+                            try { Dispatcher.Invoke((Action)delegate { RegisterForwardIds(ids, singleFiles, true); }); }
                             catch (Exception) { }
                         });
                     }
@@ -3639,7 +4545,7 @@ namespace NewLanVncViewer
                     {
                         cc.SendFiles(dirFiles.ToArray(), int.MinValue, 0, dirRels.ToArray(), delegate(int[] ids)
                         {
-                            try { Dispatcher.Invoke((Action)delegate { RegisterForwardIds(ids, dirFiles); }); }
+                            try { Dispatcher.Invoke((Action)delegate { RegisterForwardIds(ids, dirFiles, false); }); }
                             catch (Exception) { }
                         });
                     }
@@ -3648,6 +4554,7 @@ namespace NewLanVncViewer
                 {
                     Dispatcher.BeginInvoke((Action)delegate
                     {
+                        dropPending = false;
                         dragSendActive = false;
                         ShowTransfer("发送失败：" + e.Message, 0, false);
                         HideTransferSoon(5000);
@@ -3694,34 +4601,55 @@ namespace NewLanVncViewer
             return a + "|" + b;
         }
 
+        sealed class DirWalkNode
+        {
+            public string Dir;
+            public string Rel;
+            public int Depth;
+        }
+
         /// <summary>
-        /// 剪贴板版本：目录项 rel 以 '/' 结尾（接收端据此重建目录树）。
-        /// 不能复用 CollectFiles——那个只收文件，用于正向拖拽。
+        /// 剪贴板版本（迭代防栈溢出）：目录项 rel 以 '/' 结尾（接收端据此重建目录树），跳过软链/Junction 并设深度/数量上限。
         /// </summary>
         static void CollectClipTree(string dir, string relDir, List<string> files, List<string> rels)
         {
+            const int MaxDepth = 32;
+            const int MaxEntries = 5000;
             try
             {
-                foreach (string f in Directory.EnumerateFiles(dir))
+                if ((File.GetAttributes(dir) & FileAttributes.ReparsePoint) != 0) return;
+                Queue<DirWalkNode> q = new Queue<DirWalkNode>();
+                q.Enqueue(new DirWalkNode { Dir = dir, Rel = relDir, Depth = 0 });
+                while (q.Count > 0 && files.Count < MaxEntries)
                 {
+                    DirWalkNode cur = q.Dequeue();
                     try
                     {
-                        // 跳过 junction/符号链接，和被动端 CollectClip 对齐
-                        if ((File.GetAttributes(f) & FileAttributes.ReparsePoint) != 0) continue;
-                        files.Add(f);
-                        rels.Add(relDir + "/" + Path.GetFileName(f));
-                    }
-                    catch (Exception) { }
-                }
-                foreach (string d in Directory.EnumerateDirectories(dir))
-                {
-                    try
-                    {
-                        if ((File.GetAttributes(d) & FileAttributes.ReparsePoint) != 0) continue;
-                        string name = Path.GetFileName(d);
-                        files.Add(d);
-                        rels.Add(relDir + "/" + name + "/");
-                        CollectClipTree(d, relDir + "/" + name, files, rels);
+                        foreach (string f in Directory.EnumerateFiles(cur.Dir))
+                        {
+                            if (files.Count >= MaxEntries) return;
+                            try
+                            {
+                                if ((File.GetAttributes(f) & FileAttributes.ReparsePoint) != 0) continue;
+                                files.Add(f);
+                                rels.Add(cur.Rel + "/" + Path.GetFileName(f));
+                            }
+                            catch (Exception) { }
+                        }
+                        if (cur.Depth >= MaxDepth) continue;
+                        foreach (string d in Directory.EnumerateDirectories(cur.Dir))
+                        {
+                            if (files.Count >= MaxEntries) return;
+                            try
+                            {
+                                if ((File.GetAttributes(d) & FileAttributes.ReparsePoint) != 0) continue;
+                                string name = Path.GetFileName(d);
+                                files.Add(d);
+                                rels.Add(cur.Rel + "/" + name + "/");
+                                q.Enqueue(new DirWalkNode { Dir = d, Rel = cur.Rel + "/" + name, Depth = cur.Depth + 1 });
+                            }
+                            catch (Exception) { }
+                        }
                     }
                     catch (Exception) { }
                 }
@@ -3729,21 +4657,64 @@ namespace NewLanVncViewer
             catch (Exception) { }
         }
 
-        /// <summary>递归收集目录下的文件，rels 与 files 一一对应；dirs 收集目录树（含空目录，F7）。</summary>
+        /// <summary>UI-06: 迭代收集目录下的文件（跳过 ReparsePoint，限制 32 层 / 5000 文件），rels 与 files 一一对应；dirs 收集目录树（含空目录，F7）。</summary>
         static void CollectFiles(string dir, string relDir, List<string> files, List<string> rels,
-            List<string> dirs)
+            List<string> dirs, out bool truncated)
         {
+            const int MaxDepth = 32;
+            const int MaxFiles = 5000;
+            truncated = false;
             try
             {
-                dirs.Add(relDir + "/");
-                foreach (string f in Directory.EnumerateFiles(dir))
+                if ((File.GetAttributes(dir) & FileAttributes.ReparsePoint) != 0) return;
+                Queue<DirWalkNode> q = new Queue<DirWalkNode>();
+                q.Enqueue(new DirWalkNode { Dir = dir, Rel = relDir, Depth = 0 });
+                while (q.Count > 0)
                 {
-                    files.Add(f);
-                    rels.Add(relDir + "/" + Path.GetFileName(f));
-                }
-                foreach (string d in Directory.EnumerateDirectories(dir))
-                {
-                    CollectFiles(d, relDir + "/" + Path.GetFileName(d), files, rels, dirs);
+                    DirWalkNode cur = q.Dequeue();
+                    try
+                    {
+                        dirs.Add(cur.Rel + "/");
+                        foreach (string f in Directory.EnumerateFiles(cur.Dir))
+                        {
+                            if (files.Count >= MaxFiles) { truncated = true; return; }
+                            try
+                            {
+                                if ((File.GetAttributes(f) & FileAttributes.ReparsePoint) != 0) continue;
+                                files.Add(f);
+                                rels.Add(cur.Rel + "/" + Path.GetFileName(f));
+                            }
+                            catch (Exception) { }
+                        }
+                        if (cur.Depth >= MaxDepth)
+                        {
+                            try
+                            {
+                                foreach (string ignored in Directory.EnumerateDirectories(cur.Dir))
+                                {
+                                    truncated = true;
+                                    break;
+                                }
+                            }
+                            catch (Exception) { }
+                            continue;
+                        }
+                        foreach (string d in Directory.EnumerateDirectories(cur.Dir))
+                        {
+                            try
+                            {
+                                if ((File.GetAttributes(d) & FileAttributes.ReparsePoint) != 0) continue;
+                                q.Enqueue(new DirWalkNode
+                                {
+                                    Dir = d,
+                                    Rel = cur.Rel + "/" + Path.GetFileName(d),
+                                    Depth = cur.Depth + 1
+                                });
+                            }
+                            catch (Exception) { }
+                        }
+                    }
+                    catch (Exception) { }
                 }
             }
             catch (Exception) { }
@@ -3762,26 +4733,26 @@ namespace NewLanVncViewer
                 noticeUntil = DateTime.Now.AddSeconds(6);
                 Task.Run((Action)delegate
                 {
-                    ChatClient created = null;
-                    try { created = ChatClient.Connect(client.Host, client.Port, client.Password); }
-                    catch (Exception e) { Log.Write("chat channel: " + e.Message); }
+                    string err;
+                    ChatClient ready = EnsureChatClientBackground(out err);
+                    if (ready == null && !string.IsNullOrEmpty(err))
+                        Log.Write("chat channel: " + err);
                     Dispatcher.BeginInvoke((Action)delegate
                     {
                         chatConnecting = false;
-                        if (created == null)
+                        if (ready == null)
                         {
                             notice = "聊天通道连接失败";
                             noticeUntil = DateTime.Now.AddSeconds(8);
                             return;
                         }
-                        if (disposed) { created.Dispose(); return; }
-                        AttachChatClient(created);
+                        if (disposed) return;
                         OpenChat();
                     });
                 });
                 return;
             }
-            chatWindow = new ChatWindow(cc, client.Host + ":" + client.Port);
+            chatWindow = new ChatWindow(cc, FormatHostPort(client.Host, client.Port));
             chatWindow.Owner = this;
             chatWindow.Closed += delegate { chatWindow = null; };
             chatWindow.Show();
@@ -3823,7 +4794,7 @@ namespace NewLanVncViewer
                         Buffer.BlockCopy(fb.DisplayPixels, 0, copy, 0, copy.Length);
                     }
                 }
-                string addr = client.Host + ":" + client.Port;
+                string addr = FormatHostPort(client.Host, client.Port);
                 Task.Run(delegate { ThumbCache.Save(addr, copy, w, h); });
             }
             catch (Exception) { }
@@ -3868,7 +4839,7 @@ namespace NewLanVncViewer
 
         void UpdateCursorOverlay()
         {
-            if (!hasCursor || cursorImage.Source == null || image.Visibility != Visibility.Visible)
+            if (dropPending || !hasCursor || cursorImage.Source == null || image.Visibility != Visibility.Visible)
             {
                 HideCursorOverlay();
                 return;

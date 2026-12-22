@@ -19,7 +19,7 @@ namespace NewLanVnc
         public string Password { get; private set; }
 
         public PasswordDialogWpf(string current)
-            : this(current, "修改密码", "新密码（6–8 位字母/数字，VNC 上限 8 位）：", false)
+            : this(current, "修改密码", "新密码（8 位字母与数字组合，不能纯数字）：", false)
         {
         }
 
@@ -159,7 +159,7 @@ namespace NewLanVnc
                 DialogResult = true;
                 return;
             }
-            bool valid = pw.Length >= 6 && pw.Length <= 8;
+            bool valid = pw.Length == PasswordPolicy.Length;
             if (valid)
             {
                 foreach (char ch in pw)
@@ -171,9 +171,9 @@ namespace NewLanVnc
                     }
                 }
             }
-            if (!valid)
+            if (!valid || PasswordPolicy.IsWeak(pw))
             {
-                error.Text = "请输入 6–8 位字母或数字。";
+                error.Text = "请输入 8 位字母与数字组合（不能纯数字或全同字符）。";
                 error.Visibility = Visibility.Visible;
                 return;
             }

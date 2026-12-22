@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Security.AccessControl;
@@ -53,11 +54,15 @@ namespace NewLanVnc
             get { return ServiceApi.IsRunning(ServicePaths.EngineServiceName); }
         }
 
-        /// <summary>创建并保护 ProgramData 目录（提权模式下的引擎也放这里）。</summary>
+        /// <summary>创建并保护 ProgramData 目录（P1-03 / N02-4 / P2-55: 启用接管特权并递归清除既有子文件显式 ACE）。</summary>
         public static void EnsureDataDir()
         {
+            AssertNoReparsePoint(ServicePaths.DataDir);
             Directory.CreateDirectory(ServicePaths.DataDir);
-            ProtectDirectory(ServicePaths.DataDir);
+            ProtectDirectoryTree(ServicePaths.DataDir, true, false);
+            AssertNoReparsePoint(ServicePaths.EngineDir);
+            if (Directory.Exists(ServicePaths.EngineDir))
+                ProtectDirectoryTree(ServicePaths.EngineDir, true, true);
             PrepareLogDir();
         }
 
@@ -95,31 +100,45 @@ namespace NewLanVnc
                     Firewall.EnsureRules(ServicePaths.InstalledExe, port);
                     RegStore.WriteLastFirewallPort(port);
                 }
-                // 协助期间自启（重启后由 SCM 拉起，服务再校验 assist.state）；引擎保持手动。
-                ServiceApi.SetStartAuto(ServicePaths.TunnelServiceName);
-                // 幂等：老用户升级后不一定会重跑 Install，这里每次启动协助都补一次：
-                // 清掉旧版留下的 Tunnel→Engine 硬依赖（否则到期停 Engine 报 1051）、
-                // 补崩溃恢复动作、写 24 小时会话状态。
-                ServiceApi.ClearDependencies(ServicePaths.TunnelServiceName);
-                ServiceApi.SetFailureActions(ServicePaths.TunnelServiceName);
-                ServiceApi.SetStartManual(ServicePaths.EngineServiceName);
-                AssistState.Begin(port, Environment.UserName, lifetimeHours);
-                if (!ServiceApi.Start(ServicePaths.TunnelServiceName))
+                bool stateCommitted = false;
+                try
                 {
-                    int code = System.Runtime.InteropServices.Marshal.GetLastWin32Error();
-                    RollbackStart(wasRunning, engineWasRunning);
-                    if (code != 1056) return "启动系统服务失败（错误码 " + code + "）。";
+                    // 协助期间自启（重启后由 SCM 拉起，服务再校验 assist.state）；引擎保持手动。
+                    stateCommitted = true;
+                    ServiceApi.SetStartAuto(ServicePaths.TunnelServiceName);
+                    // 幂等：老用户升级后不一定会重跑 Install，这里每次启动协助都补一次：
+                    // 清掉旧版留下的 Tunnel→Engine 硬依赖（否则到期停 Engine 报 1051）、
+                    // 补崩溃恢复动作、写 24 小时会话状态。
+                    ServiceApi.ClearDependencies(ServicePaths.TunnelServiceName);
+                    ServiceApi.SetFailureActions(ServicePaths.TunnelServiceName);
+                    ServiceApi.SetStartManual(ServicePaths.EngineServiceName);
+                    AssistState.Begin(port, Environment.UserName, lifetimeHours);
+                    if (!ServiceApi.Start(ServicePaths.TunnelServiceName))
+                    {
+                        int code = System.Runtime.InteropServices.Marshal.GetLastWin32Error();
+                        // AG-08: 1056(ERROR_SERVICE_ALREADY_RUNNING) 不得触发回滚，否则会清掉正在运行服务的 assist.state！
+                        if (code != 1056)
+                        {
+                            RollbackStart(wasRunning, engineWasRunning);
+                            return "启动系统服务失败（错误码 " + code + "）。";
+                        }
+                    }
+                    if (!WaitListening(port, 20, ServicePaths.InstalledExe))
+                    {
+                        // 启动/就绪失败必须保持"停止"：撤销刚写的开机自启和有效会话，
+                        // 否则故障消失后重启电脑，服务会按 assist.state 自行开启（D3）。
+                        RollbackStart(wasRunning, engineWasRunning);
+                        int? owner = NetInfo.PortOwnerPid(port);
+                        if (owner != null) return "端口 " + port + " 已被其他程序占用（PID " + owner.Value + "）。";
+                        return "端口 " + port + " 未能在 20 秒内监听。";
+                    }
+                    return null;
                 }
-                if (!WaitListening(port, 20, ServicePaths.InstalledExe))
+                catch (Exception e)
                 {
-                    // 启动/就绪失败必须保持"停止"：撤销刚写的开机自启和有效会话，
-                    // 否则故障消失后重启电脑，服务会按 assist.state 自行开启（D3）。
-                    RollbackStart(wasRunning, engineWasRunning);
-                    int? owner = NetInfo.PortOwnerPid(port);
-                    if (owner != null) return "端口 " + port + " 已被其他程序占用（PID " + owner.Value + "）。";
-                    return "端口 " + port + " 未能在 20 秒内监听。";
+                    if (stateCommitted) RollbackStart(wasRunning, engineWasRunning);
+                    return e.Message;
                 }
-                return null;
             }
             catch (Exception e) { return e.Message; }
         }
@@ -251,17 +270,30 @@ namespace NewLanVnc
                 if (!WaitListening(port + 10, 20, engine))
                     return "TightVNC 服务未能在 20 秒内就绪（端口 " + (port + 10) + "）。";
 
+                string binPath = "\"" + target + "\" --service";
+                // AG-08: 已存在服务时优先用 ChangeServiceConfig 原地更新路径并清空旧依赖，避免 Delete+Create 撞 1072。
+                bool tunnelReady = false;
                 if (tunnelExisted)
                 {
                     StopAndWait(ServicePaths.TunnelServiceName, 15);
-                    ServiceApi.Delete(ServicePaths.TunnelServiceName);
-                    Thread.Sleep(500);
+                    if (ServiceApi.UpdateBinPath(ServicePaths.TunnelServiceName, "SpanScreen 加密隧道", binPath))
+                    {
+                        tunnelReady = true;
+                    }
+                    else
+                    {
+                        ServiceApi.Delete(ServicePaths.TunnelServiceName);
+                        DateTime delEnd = DateTime.Now.AddSeconds(10);
+                        while (DateTime.Now < delEnd && ServiceApi.Exists(ServicePaths.TunnelServiceName))
+                            Thread.Sleep(250);
+                    }
                 }
-                string binPath = "\"" + target + "\" --service";
-                // 不再硬依赖 Engine：引擎的启动/停止由 Tunnel 在服务启动、到期时管理。
-                // 保留旧依赖会导致"到期停 Engine"被 SCM 拒绝（1051）。
-                if (!ServiceApi.Create(ServicePaths.TunnelServiceName, "SpanScreen 加密隧道", binPath, null))
-                    return "创建加密隧道服务失败（错误码 " + System.Runtime.InteropServices.Marshal.GetLastWin32Error() + "）。";
+                if (!tunnelReady)
+                {
+                    // 不再硬依赖 Engine：引擎的启动/停止由 Tunnel 在服务启动、到期时管理。
+                    if (!ServiceApi.Create(ServicePaths.TunnelServiceName, "SpanScreen 加密隧道", binPath, null))
+                        return "创建加密隧道服务失败（错误码 " + System.Runtime.InteropServices.Marshal.GetLastWin32Error() + "）。";
+                }
                 // 崩溃自动拉起（5s/30s/60s，24h 重置）。引擎服务暂不设，见 ServiceApi.SetFailureActions 注释。
                 if (!ServiceApi.SetFailureActions(ServicePaths.TunnelServiceName))
                     Log.Info("set failure actions failed (tunnel)");
@@ -300,10 +332,13 @@ namespace NewLanVnc
                 if (!ok)
                 {
                     Log.Info("install failed, rolling back");
+                    // AG-08: 失败回滚必须同步撤回 AssistState 并把隧道服务改回 Manual，防止重启后静默暴露远控。
+                    try { AssistState.Clear(); } catch (Exception) { }
                     try
                     {
                         if (ServiceApi.Exists(ServicePaths.TunnelServiceName))
                         {
+                            ServiceApi.SetStartManual(ServicePaths.TunnelServiceName);
                             ServiceApi.Stop(ServicePaths.TunnelServiceName);
                             WaitStopped(ServicePaths.TunnelServiceName, 15);
                             if (!tunnelExisted) ServiceApi.Delete(ServicePaths.TunnelServiceName);
@@ -473,42 +508,231 @@ namespace NewLanVnc
             catch (Exception e) { return e.Message; }
         }
 
-        static void ProtectDirectory(string dir)
+        static void AssertNoReparsePoint(string path)
         {
+            if (string.IsNullOrEmpty(path)) return;
             try
             {
-                DirectoryInfo info = new DirectoryInfo(dir);
-                DirectorySecurity sec = info.GetAccessControl();
-                sec.SetAccessRuleProtection(true, false);
+                if (Directory.Exists(path) || File.Exists(path))
+                {
+                    FileAttributes attr = File.GetAttributes(path);
+                    if ((attr & FileAttributes.ReparsePoint) != 0)
+                        throw new UnauthorizedAccessException("安全拦截：目录为符号链接或联接点：" + path);
+                }
+            }
+            catch (UnauthorizedAccessException) { throw; }
+            catch (Exception) { }
+        }
+
+        static bool IsPrivilegedSid(SecurityIdentifier sid)
+        {
+            if (sid == null) return false;
+            return sid.IsWellKnown(WellKnownSidType.LocalSystemSid)
+                || sid.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid);
+        }
+
+        [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+        struct LUID { public uint LowPart; public int HighPart; }
+
+        [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+        struct TOKEN_PRIVILEGES
+        {
+            public uint PrivilegeCount;
+            public LUID Luid;
+            public uint Attributes;
+        }
+
+        [System.Runtime.InteropServices.DllImport("advapi32.dll", SetLastError = true)]
+        static extern bool OpenProcessToken(IntPtr processHandle, uint desiredAccess, out IntPtr tokenHandle);
+
+        [System.Runtime.InteropServices.DllImport("advapi32.dll", SetLastError = true, CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+        static extern bool LookupPrivilegeValue(string lpSystemName, string lpName, out LUID lpLuid);
+
+        [System.Runtime.InteropServices.DllImport("advapi32.dll", SetLastError = true)]
+        static extern bool AdjustTokenPrivileges(IntPtr tokenHandle, bool disableAllPrivileges,
+            ref TOKEN_PRIVILEGES newState, uint bufferLength, IntPtr previousState, IntPtr returnLength);
+
+        [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool CloseHandle(IntPtr hObject);
+
+        const uint TOKEN_ADJUST_PRIVILEGES = 0x0020;
+        const uint TOKEN_QUERY = 0x0008;
+        const uint SE_PRIVILEGE_ENABLED = 0x00000002;
+
+        static void SetProcessPrivilege(string privName, bool enable)
+        {
+            IntPtr hToken = IntPtr.Zero;
+            try
+            {
+                if (!OpenProcessToken(System.Diagnostics.Process.GetCurrentProcess().Handle,
+                    TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, out hToken))
+                    return;
+                LUID luid;
+                if (!LookupPrivilegeValue(null, privName, out luid)) return;
+                TOKEN_PRIVILEGES tp = new TOKEN_PRIVILEGES();
+                tp.PrivilegeCount = 1;
+                tp.Luid = luid;
+                tp.Attributes = enable ? SE_PRIVILEGE_ENABLED : 0u;
+                AdjustTokenPrivileges(hToken, false, ref tp, 0, IntPtr.Zero, IntPtr.Zero);
+            }
+            catch (Exception) { }
+            finally
+            {
+                if (hToken != IntPtr.Zero) { try { CloseHandle(hToken); } catch (Exception) { } }
+            }
+        }
+
+        /// <summary>
+        /// P1-03 / N02-4 / P2-55 / P2-37: 启用 SeTakeOwnershipPrivilege 与 SeRestorePrivilege 接管属主，
+        /// 清除预建目录与全部既有子文件的低权属主及非继承显式 ACE，拒绝一切符号链接/目录联接。
+        /// </summary>
+        internal static void ProtectDirectoryTree(string dir, bool strictThrow, bool recursiveFiles)
+        {
+            SetProcessPrivilege("SeTakeOwnershipPrivilege", true);
+            SetProcessPrivilege("SeRestorePrivilege", true);
+            try
+            {
+                AssertNoReparsePoint(dir);
                 SecurityIdentifier system = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
                 SecurityIdentifier admins = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
-                SecurityIdentifier users = new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null);
-                sec.AddAccessRule(new FileSystemAccessRule(system, FileSystemRights.FullControl, InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
-                sec.AddAccessRule(new FileSystemAccessRule(admins, FileSystemRights.FullControl, InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
-                // 允许普通用户穿过目录读取 logs 子目录，但不能列出/读取其它文件。
-                sec.AddAccessRule(new FileSystemAccessRule(users, FileSystemRights.Traverse, InheritanceFlags.None, PropagationFlags.None, AccessControlType.Allow));
-                info.SetAccessControl(sec);
+                SecurityIdentifier targetOwner = admins;
+                try
+                {
+                    WindowsIdentity cur = WindowsIdentity.GetCurrent();
+                    if (cur != null && cur.User != null && cur.User.IsWellKnown(WellKnownSidType.LocalSystemSid))
+                        targetOwner = system;
+                }
+                catch (Exception) { }
+
+                ApplyDirSecurity(dir, targetOwner, system, admins);
+
+                if (recursiveFiles)
+                {
+                    Queue<string> dirs = new Queue<string>();
+                    dirs.Enqueue(dir);
+                    while (dirs.Count > 0)
+                    {
+                        string curDir = dirs.Dequeue();
+                        string[] subDirs;
+                        try { subDirs = Directory.GetDirectories(curDir); }
+                        catch (Exception) { continue; }
+                        for (int i = 0; i < subDirs.Length; i++)
+                        {
+                            AssertNoReparsePoint(subDirs[i]);
+                            ApplyDirSecurity(subDirs[i], targetOwner, system, admins);
+                            dirs.Enqueue(subDirs[i]);
+                        }
+                        string[] files;
+                        try { files = Directory.GetFiles(curDir); }
+                        catch (Exception) { continue; }
+                        for (int i = 0; i < files.Length; i++)
+                        {
+                            AssertNoReparsePoint(files[i]);
+                            ApplyFileSecurity(files[i], targetOwner, system, admins);
+                        }
+                    }
+                }
             }
-            catch (Exception e) { Log.Info("protect dir: " + e.Message); }
+            catch (Exception e)
+            {
+                Log.Info("protect dir failed (" + dir + "): " + e.Message);
+                if (strictThrow) throw;
+            }
+            finally
+            {
+                SetProcessPrivilege("SeTakeOwnershipPrivilege", false);
+                SetProcessPrivilege("SeRestorePrivilege", false);
+            }
+        }
+
+        static void ApplyDirSecurity(string dir, SecurityIdentifier targetOwner, SecurityIdentifier system, SecurityIdentifier admins)
+        {
+            DirectoryInfo info = new DirectoryInfo(dir);
+            // 先独立接管 Owner（当低权预建者剔除管理员 WRITE_DAC 时，必须先凭 SeTakeOwnership 接管属主，才能紧接着重置 DACL！）
+            DirectorySecurity ownerOnly = new DirectorySecurity();
+            ownerOnly.SetOwner(targetOwner);
+            info.SetAccessControl(ownerOnly);
+
+            DirectorySecurity sec = new DirectorySecurity();
+            sec.SetOwner(targetOwner);
+            sec.SetAccessRuleProtection(true, false);
+            sec.AddAccessRule(new FileSystemAccessRule(system, FileSystemRights.FullControl,
+                InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
+            sec.AddAccessRule(new FileSystemAccessRule(admins, FileSystemRights.FullControl,
+                InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
+            info.SetAccessControl(sec);
+
+            DirectorySecurity verify = info.GetAccessControl(AccessControlSections.Owner | AccessControlSections.Access);
+            SecurityIdentifier actualOwner = verify.GetOwner(typeof(SecurityIdentifier)) as SecurityIdentifier;
+            if (!IsPrivilegedSid(actualOwner))
+                throw new UnauthorizedAccessException("数据目录属主安全接管失败：" + dir);
+        }
+
+        static void ApplyFileSecurity(string file, SecurityIdentifier targetOwner, SecurityIdentifier system, SecurityIdentifier admins)
+        {
+            FileInfo fi = new FileInfo(file);
+            FileSecurity ownerOnly = new FileSecurity();
+            ownerOnly.SetOwner(targetOwner);
+            fi.SetAccessControl(ownerOnly);
+
+            FileSecurity sec = new FileSecurity();
+            sec.SetOwner(targetOwner);
+            sec.SetAccessRuleProtection(true, false);
+            sec.AddAccessRule(new FileSystemAccessRule(system, FileSystemRights.FullControl, AccessControlType.Allow));
+            sec.AddAccessRule(new FileSystemAccessRule(admins, FileSystemRights.FullControl, AccessControlType.Allow));
+            fi.SetAccessControl(sec);
+
+            FileSecurity verify = fi.GetAccessControl(AccessControlSections.Owner | AccessControlSections.Access);
+            SecurityIdentifier actualOwner = verify.GetOwner(typeof(SecurityIdentifier)) as SecurityIdentifier;
+            if (!IsPrivilegedSid(actualOwner))
+                throw new UnauthorizedAccessException("子文件属主安全接管失败：" + file);
         }
 
         static void PrepareLogDir()
         {
+            // P2-55: 审计与服务日志目录及其全部既有日志文件仅限 SYSTEM/Administrators 访问；
+            // 若发现安装前由非高权用户预建的固定名日志（可能常驻旧读句柄），先接管再移除/换名脱离原 inode，
+            // 让服务以高权新建干净的 audit.log / service.log 对象。
+            AssertNoReparsePoint(ServicePaths.LogDir);
+            Directory.CreateDirectory(ServicePaths.LogDir);
+            List<string> untrustedLogs = new List<string>();
             try
             {
-                Directory.CreateDirectory(ServicePaths.LogDir);
-                DirectoryInfo info = new DirectoryInfo(ServicePaths.LogDir);
-                DirectorySecurity sec = info.GetAccessControl();
-                sec.SetAccessRuleProtection(true, false);
-                SecurityIdentifier system = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
-                SecurityIdentifier admins = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
-                SecurityIdentifier users = new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null);
-                sec.AddAccessRule(new FileSystemAccessRule(system, FileSystemRights.FullControl, InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
-                sec.AddAccessRule(new FileSystemAccessRule(admins, FileSystemRights.FullControl, InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
-                sec.AddAccessRule(new FileSystemAccessRule(users, FileSystemRights.ReadAndExecute, InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
-                info.SetAccessControl(sec);
+                string[] existing = Directory.GetFiles(ServicePaths.LogDir);
+                for (int i = 0; i < existing.Length; i++)
+                {
+                    try
+                    {
+                        AssertNoReparsePoint(existing[i]);
+                        FileSecurity fs = new FileInfo(existing[i]).GetAccessControl(AccessControlSections.Owner);
+                        SecurityIdentifier owner = fs.GetOwner(typeof(SecurityIdentifier)) as SecurityIdentifier;
+                        if (!IsPrivilegedSid(owner)) untrustedLogs.Add(existing[i]);
+                    }
+                    catch (Exception) { untrustedLogs.Add(existing[i]); }
+                }
             }
-            catch (Exception e) { Log.Info("prepare log dir: " + e.Message); }
+            catch (Exception) { }
+
+            ProtectDirectoryTree(ServicePaths.LogDir, true, true);
+
+            for (int i = 0; i < untrustedLogs.Count; i++)
+            {
+                string f = untrustedLogs[i];
+                try
+                {
+                    if (File.Exists(f)) File.Delete(f);
+                }
+                catch (Exception)
+                {
+                    // 已被低权进程占锁无法删除时，移出固定文件名（Windows 允许改名已打开文件），阻止后续新日志写入旧 inode
+                    try
+                    {
+                        string quarantine = f + ".quarantine." + Guid.NewGuid().ToString("N");
+                        if (File.Exists(f)) File.Move(f, quarantine);
+                    }
+                    catch (Exception) { }
+                }
+            }
         }
 
         static void TryRemoveControlUiRun()
@@ -537,17 +761,29 @@ namespace NewLanVnc
         static void KillEngineControlUi()
         {
             string ours = Path.Combine(ServicePaths.EngineDir, "tvnserver.exe");
-            foreach (Process p in Process.GetProcessesByName("tvnserver"))
+            Process[] list = null;
+            try
             {
-                try
+                list = Process.GetProcessesByName("tvnserver");
+                foreach (Process p in list)
                 {
-                    if (p.SessionId == 0) continue;
-                    string path = NetInfo.ProcessImagePath(p.Id);
-                    if (!string.Equals(path, ours, StringComparison.OrdinalIgnoreCase)) continue;
-                    p.Kill();
-                    p.WaitForExit(1500);
+                    try
+                    {
+                        if (p.SessionId == 0) continue;
+                        string path = NetInfo.ProcessImagePath(p.Id);
+                        if (!string.Equals(path, ours, StringComparison.OrdinalIgnoreCase)) continue;
+                        p.Kill();
+                        p.WaitForExit(1500);
+                    }
+                    catch (Exception) { }
                 }
-                catch (Exception) { }
+            }
+            catch (Exception) { }
+            finally
+            {
+                if (list != null)
+                    foreach (Process p in list)
+                        try { p.Dispose(); } catch (Exception) { }
             }
         }
 
@@ -599,23 +835,36 @@ namespace NewLanVnc
 
         static void StopAgents(string installedExe)
         {
+            int selfPid = Process.GetCurrentProcess().Id;
             foreach (string name in new string[] { "SpanScreen", "SpanScreen被控端", "新LAN-VNC", "新LAN-VNC被控端" })
             {
-                foreach (Process p in Process.GetProcessesByName(name))
+                Process[] list = null;
+                try
                 {
-                    try
+                    list = Process.GetProcessesByName(name);
+                    foreach (Process p in list)
                     {
-                        if (p.Id == Process.GetCurrentProcess().Id) continue;
-                        if (p.SessionId == 0) continue;
-                        string path;
-                        try { path = p.MainModule.FileName; }
-                        catch (Exception) { continue; }
-                        if (!string.Equals(path, installedExe, StringComparison.OrdinalIgnoreCase)) continue;
-                        Log.Info("stopping agent pid=" + p.Id);
-                        p.Kill();
-                        p.WaitForExit(2000);
+                        try
+                        {
+                            if (p.Id == selfPid) continue;
+                            if (p.SessionId == 0) continue;
+                            string path;
+                            try { path = p.MainModule.FileName; }
+                            catch (Exception) { continue; }
+                            if (!string.Equals(path, installedExe, StringComparison.OrdinalIgnoreCase)) continue;
+                            Log.Info("stopping agent pid=" + p.Id);
+                            p.Kill();
+                            p.WaitForExit(2000);
+                        }
+                        catch (Exception) { }
                     }
-                    catch (Exception) { }
+                }
+                catch (Exception) { }
+                finally
+                {
+                    if (list != null)
+                        foreach (Process p in list)
+                            try { p.Dispose(); } catch (Exception) { }
                 }
             }
         }
@@ -669,12 +918,15 @@ namespace NewLanVnc
         {
             try
             {
-                if (!wasRunning && ServiceApi.IsRunning(ServicePaths.TunnelServiceName))
-                    StopAndWait(ServicePaths.TunnelServiceName, 15);
-                if (!engineWasRunning && ServiceApi.IsRunning(ServicePaths.EngineServiceName))
-                    StopAndWait(ServicePaths.EngineServiceName, 10);
-                ServiceApi.SetStartManual(ServicePaths.TunnelServiceName);
-                AssistState.Clear();
+                if (!wasRunning)
+                {
+                    if (ServiceApi.IsRunning(ServicePaths.TunnelServiceName))
+                        StopAndWait(ServicePaths.TunnelServiceName, 15);
+                    if (!engineWasRunning && ServiceApi.IsRunning(ServicePaths.EngineServiceName))
+                        StopAndWait(ServicePaths.EngineServiceName, 10);
+                    ServiceApi.SetStartManual(ServicePaths.TunnelServiceName);
+                    AssistState.Clear();
+                }
                 Log.Info("service start rolled back (wasRunning=" + wasRunning +
                     ", engineWasRunning=" + engineWasRunning + ")");
             }
@@ -747,7 +999,7 @@ namespace NewLanVnc
             return false;
         }
 
-        /// <summary>停止服务并等待 STOPPED；依赖服务尚未停稳（1051）时自动重试。</summary>
+        /// <summary>停止服务并等待 STOPPED；AG-11 处理 STOP_PENDING (3) 且兼容 1051 依赖重试。</summary>
         static bool StopAndWait(string name, int seconds)
         {
             DateTime end = DateTime.Now.AddSeconds(seconds);
@@ -755,8 +1007,18 @@ namespace NewLanVnc
             {
                 uint state = ServiceApi.QueryState(name);
                 if (state == 0 || state == 1) return true;
+                if (state == 3)
+                {
+                    int rem = Math.Max(1, (int)(end - DateTime.Now).TotalSeconds + 1);
+                    return WaitStopped(name, Math.Max(rem, 15));
+                }
                 int code = ServiceApi.StopEx(name);
-                if (code == 0) return WaitStopped(name, 15);
+                if (code == 0 || code == 1062) return WaitStopped(name, 15);
+                if (code == 1061 && ServiceApi.QueryState(name) == 3)
+                {
+                    int rem = Math.Max(1, (int)(end - DateTime.Now).TotalSeconds + 1);
+                    return WaitStopped(name, Math.Max(rem, 15));
+                }
                 if (code != 1051)
                 {
                     Log.Info("stop " + name + " failed: " + code);

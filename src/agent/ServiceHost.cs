@@ -37,6 +37,8 @@ namespace NewLanVnc
                 // 触发 5s/30s/60s 恢复动作反复拉起、刷错误日志。
                 Log.Info("assist state missing or expired, service stops (no auto-restart)");
                 try { ServiceApi.SetStartManual(ServicePaths.TunnelServiceName); } catch (Exception) { }
+                // VS-04: 离线到期停服时同样撤销三类免弹窗授权并刷新 HKLM\ConsentRevokedUtc。
+                try { DisplayConsent.ClearAllAssistConsents(); } catch (Exception) { }
                 Refused = true;
                 return;
             }
@@ -78,8 +80,9 @@ namespace NewLanVnc
             // 上次若引擎崩溃过，crash.dmp 会留在 TightVNC 目录；后台搬到 logs，别拖慢服务启动。
             ThreadPool.QueueUserWorkItem(delegate { CrashDump.AdoptEngineDump(); });
 
-            // 本机控制通道：助手用它查剩余时间、请求停止协助（回环 + Agent 令牌校验）。
-            AssistControl.Start(delegate(string cmd)
+            // 本机控制通道：助手用它查剩余时间、请求停止协助（回环 + 双向 HMAC 校验）。
+            // AG-01: 端口被抢占/绑定失败时必须中止服务启动，避免拉起后的 AgentHost 连到仿冒监听者。
+            if (!AssistControl.Start(delegate(string cmd)
             {
                 if (cmd == "STATUS")
                 {
@@ -102,7 +105,11 @@ namespace NewLanVnc
                     return "ok remaining=" + remain;
                 }
                 return "err unknown";
-            });
+            }))
+            {
+                try { tunnel.Stop(); } catch (Exception) { }
+                throw new Exception("本机控制通道端口 " + AssistControl.Port + " 绑定失败");
+            }
 
             // 服务启动时若已有用户登录（重启后自动恢复的场景），立即把助手拉到活动会话。
             try { AgentLauncher.Start(AgentLauncher.ResolveSession()); } catch (Exception) { }
@@ -140,6 +147,7 @@ namespace NewLanVnc
             Log.Info("assist shutdown: " + reason);
             Log.Audit("assist_stop", "reason", reason);
             AssistState.Clear();
+            try { DisplayConsent.ClearAllAssistConsents(); } catch (Exception) { }
             try { ServiceApi.Stop(ServicePaths.EngineServiceName); } catch (Exception) { }
             try { ServiceApi.SetStartManual(ServicePaths.TunnelServiceName); } catch (Exception) { }
             try { AgentLauncher.SignalActiveExit(); } catch (Exception) { }

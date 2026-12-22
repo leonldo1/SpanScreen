@@ -31,7 +31,6 @@ namespace NewLanVnc
             lock (loadLock)
             {
                 if (sasLoaded) return;
-                sasLoaded = true;
                 try
                 {
                     string[] candidates =
@@ -43,7 +42,12 @@ namespace NewLanVnc
                     foreach (string p in candidates)
                     {
                         if (!File.Exists(p)) continue;
-                        if (LoadLibrary(p) != IntPtr.Zero) return;
+                        if (LoadLibrary(p) != IntPtr.Zero)
+                        {
+                            // AG-20: 仅在真正加载成功后置位，避免首次未解压即永久置死不再重试。
+                            sasLoaded = true;
+                            return;
+                        }
                         Log.Info("sas.dll load failed: " + p);
                     }
                     Log.Info("sas.dll not found in engine dir");
@@ -55,6 +59,13 @@ namespace NewLanVnc
         /// <summary>返回认证是否通过；SAS 命令本身的结果仍通过状态字节回给控制端。</summary>
         public static bool Handle(Stream s, Func<string> passwordProvider)
         {
+            bool viewOnlyRejected;
+            return Handle(s, passwordProvider, out viewOnlyRejected);
+        }
+
+        public static bool Handle(Stream s, Func<string> passwordProvider, out bool viewOnlyRejected)
+        {
+            viewOnlyRejected = false;
             try
             {
                 byte[] challenge = new byte[16];
@@ -68,7 +79,20 @@ namespace NewLanVnc
                 byte[] expected = VncCrypto.RfbResponse(pw, challenge);
                 int diff = 0;
                 for (int i = 0; i < 16; i++) diff |= expected[i] ^ response[i];
-                if (diff != 0) { s.WriteByte(1); s.Flush(); return false; }
+                if (diff != 0)
+                {
+                    string vo = RegStore.ReadEffectiveViewOnlyPassword();
+                    if (!string.IsNullOrEmpty(vo))
+                    {
+                        byte[] voExp = VncCrypto.RfbResponse(vo, challenge);
+                        int voDiff = 0;
+                        for (int i = 0; i < 16; i++) voDiff |= voExp[i] ^ response[i];
+                        if (voDiff == 0) viewOnlyRejected = true;
+                    }
+                    s.WriteByte(1);
+                    s.Flush();
+                    return false;
+                }
                 s.WriteByte(0);
                 s.Flush();
             }

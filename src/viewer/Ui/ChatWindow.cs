@@ -42,7 +42,9 @@ namespace NewLanVncViewer
         readonly Dictionary<int, SendItem> sendItems = new Dictionary<int, SendItem>();
         readonly HashSet<string> tempFiles = new HashSet<string>();
         bool accepted;
-        bool peerClosed;
+        volatile bool peerClosed;
+        volatile bool windowClosed;
+        Action cancelActiveConfirm;
 
         public ChatWindow(ChatClient client, string address)
         {
@@ -54,6 +56,8 @@ namespace NewLanVncViewer
             MinHeight = 400;
             WindowStartupLocation = WindowStartupLocation.CenterOwner;
             Background = NewLanVnc.Theme.Brush("bg");
+            Foreground = NewLanVnc.Theme.Brush("text");
+            NewLanVnc.Theme.ApplyWindowChrome(this);
             FontFamily = new FontFamily("Microsoft YaHei UI");
             FontSize = 13;
             AllowDrop = true;
@@ -104,6 +108,10 @@ namespace NewLanVncViewer
             input.AcceptsReturn = true;
             input.TextWrapping = TextWrapping.Wrap;
             input.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
+            input.Background = NewLanVnc.Theme.Brush("surface2");
+            input.Foreground = NewLanVnc.Theme.Brush("text");
+            input.BorderBrush = NewLanVnc.Theme.Brush("borderStrong");
+            input.CaretBrush = NewLanVnc.Theme.Brush("text");
             input.Margin = new Thickness(10, 8, 8, 4);
             input.Padding = new Thickness(4);
             Grid.SetRow(input, 0);
@@ -112,6 +120,9 @@ namespace NewLanVncViewer
 
             btnSend = new Button();
             btnSend.Content = "发送";
+            btnSend.Background = NewLanVnc.Theme.Brush("accentBtn");
+            btnSend.Foreground = NewLanVnc.Theme.Brush("onAccent");
+            btnSend.BorderBrush = NewLanVnc.Theme.Brush("accentBtn");
             btnSend.Margin = new Thickness(0, 8, 10, 4);
             btnSend.Click += delegate { SendInput(); };
             Grid.SetRow(btnSend, 0);
@@ -163,13 +174,24 @@ namespace NewLanVncViewer
             client.SendFailed += ClientSendFailed;
             client.SendCancelled += ClientSendCancelled;
             client.SendRejected += ClientSendRejected;
-            // 不再注入接收确认：一律自动接收（ConfirmReceive=null 时 ChatClient 直接放行）。
-            client.ConfirmReceive = null;
+            // UI-12 / VR-04: 聊天窗打开期间，非可执行大文件自动接收；可执行/脚本/快捷方式弹 30s 自动超时的非阻塞确认窗，
+            // 绝不以无超时同步 MessageBox 卡死 ChatClient.ReaderLoop。
+            Func<string, long, bool> prevConfirm = client.ConfirmReceive;
+            client.ConfirmReceive = delegate(string name, long size)
+            {
+                if (!ChatFiles.NeedsConfirm(name, 0)) return true;
+                if (windowClosed) return false;
+                return ConfirmReceiveWithTimeout(name, size, 30);
+            };
 
             NewLanVnc.Theme.Changed += ApplyThemeNow;
             Closed += delegate { NewLanVnc.Theme.Changed -= ApplyThemeNow; };
             Closed += delegate
             {
+                windowClosed = true;
+                Action cancel = cancelActiveConfirm;
+                cancelActiveConfirm = null;
+                if (cancel != null) { try { cancel(); } catch (Exception) { } }
                 client.Accepted -= ClientAccepted;
                 client.TextReceived -= ClientText;
                 client.PeerClosed -= ClientPeerClosed;
@@ -183,12 +205,84 @@ namespace NewLanVncViewer
                 client.SendFailed -= ClientSendFailed;
                 client.SendCancelled -= ClientSendCancelled;
                 client.SendRejected -= ClientSendRejected;
-                client.ConfirmReceive = null;
+                client.ConfirmReceive = prevConfirm;
                 CleanupAllTemp();
                 if (!peerClosed) client.CloseChat();
             };
 
             Loaded += delegate { input.Focus(); };
+        }
+
+        bool ConfirmReceiveWithTimeout(string name, long size, int timeoutSec)
+        {
+            using (System.Threading.ManualResetEventSlim done = new System.Threading.ManualResetEventSlim(false))
+            {
+                bool allowed = false;
+                Window dlg = null;
+                try
+                {
+                    Dispatcher.BeginInvoke((Action)delegate
+                    {
+                        if (windowClosed) { done.Set(); return; }
+                        dlg = NewLanVnc.UiKit.DialogShell("确认接收高危文件", 440, 200);
+                        dlg.Height = double.NaN;
+                        dlg.SizeToContent = SizeToContent.Height;
+                        dlg.MinHeight = 160;
+                        dlg.Owner = this;
+                        StackPanel col = new StackPanel();
+                        col.Margin = new Thickness(20);
+                        col.Children.Add(NewLanVnc.UiKit.Text(
+                            "对方正在发送可执行/脚本文件：\r\n" + name + "（" + ChatFiles.FormatSize(size) + "）\r\n\r\n" +
+                            "接收后将标记来源安全属性且不会自动运行，" + timeoutSec + " 秒内未操作将自动拒收。确定接收吗？",
+                            NewLanVnc.Theme.FsBody, "text2", false, true));
+                        Button btnNo = NewLanVnc.UiKit.Button("拒收", NewLanVnc.BtnKind.Normal);
+                        Button btnYes = NewLanVnc.UiKit.Button("接收", NewLanVnc.BtnKind.Danger);
+                        btnNo.Width = 92;
+                        btnYes.Width = 92;
+                        btnNo.IsCancel = true;
+                        btnNo.IsDefault = true;
+                        btnNo.Click += delegate { allowed = false; dlg.Close(); };
+                        btnYes.Click += delegate { allowed = true; dlg.Close(); };
+                        StackPanel row = NewLanVnc.UiKit.ButtonRow(btnNo, btnYes);
+                        row.Margin = new Thickness(0, 16, 0, 0);
+                        col.Children.Add(row);
+                        dlg.Content = col;
+                        System.Windows.Threading.DispatcherTimer timer = new System.Windows.Threading.DispatcherTimer();
+                        timer.Interval = TimeSpan.FromSeconds(timeoutSec);
+                        timer.Tick += delegate
+                        {
+                            timer.Stop();
+                            try { dlg.Close(); } catch (Exception) { }
+                        };
+                        dlg.Closed += delegate
+                        {
+                            timer.Stop();
+                            cancelActiveConfirm = null;
+                            done.Set();
+                        };
+                        cancelActiveConfirm = delegate
+                        {
+                            try { dlg.Close(); } catch (Exception) { }
+                        };
+                        timer.Start();
+                        dlg.Show();
+                    });
+                    if (!done.Wait(TimeSpan.FromSeconds(timeoutSec + 2)))
+                    {
+                        try
+                        {
+                            Dispatcher.BeginInvoke((Action)delegate
+                            {
+                                if (dlg != null) { try { dlg.Close(); } catch (Exception) { } }
+                            });
+                        }
+                        catch (Exception) { }
+                        return false;
+                    }
+                    return allowed;
+                }
+                catch (Exception) { return false; }
+            }
         }
 
         static Button MakeSmallButton(string text)
@@ -197,6 +291,9 @@ namespace NewLanVncViewer
             b.Content = text;
             b.Padding = new Thickness(10, 2, 10, 2);
             b.Margin = new Thickness(0, 2, 8, 2);
+            b.Background = NewLanVnc.Theme.Brush("surface2");
+            b.Foreground = NewLanVnc.Theme.Brush("text");
+            b.BorderBrush = NewLanVnc.Theme.Brush("borderStrong");
             b.Focusable = false;
             return b;
         }
@@ -404,6 +501,8 @@ namespace NewLanVncViewer
                 Dispatcher.BeginInvoke(new Action(delegate
                 {
                     Background = NewLanVnc.Theme.Brush("bg");
+                    Foreground = NewLanVnc.Theme.Brush("text");
+                    NewLanVnc.Theme.ApplyWindowChrome(this);
                     NewLanVnc.UiKit.Rethemize(this);
                 }));
             }
@@ -432,6 +531,7 @@ namespace NewLanVncViewer
             StackPanel sp = new StackPanel();
             TextBlock title = new TextBlock();
             title.Text = "等待发送：" + name;
+            title.Foreground = NewLanVnc.Theme.Brush("text");
             title.TextWrapping = TextWrapping.Wrap;
             sp.Children.Add(title);
 
@@ -446,6 +546,9 @@ namespace NewLanVncViewer
             cancel.Content = "取消";
             cancel.Padding = new Thickness(8, 2, 8, 2);
             cancel.Margin = new Thickness(10, 0, 0, 0);
+            cancel.Background = NewLanVnc.Theme.Brush("surface2");
+            cancel.Foreground = NewLanVnc.Theme.Brush("text");
+            cancel.BorderBrush = NewLanVnc.Theme.Brush("borderStrong");
             cancel.VerticalAlignment = VerticalAlignment.Center;
             cancel.Focusable = false;
             Grid.SetColumn(cancel, 1);
@@ -504,6 +607,7 @@ namespace NewLanVncViewer
             try { size = new FileInfo(path).Length; } catch (Exception) { }
             TextBlock title = new TextBlock();
             title.Text = (incoming ? "收到文件：" : "发送文件：") + name + "（" + ChatFiles.FormatSize(size) + "）";
+            title.Foreground = NewLanVnc.Theme.Brush("text");
             title.TextWrapping = TextWrapping.Wrap;
             sp.Children.Add(title);
 
@@ -538,6 +642,13 @@ namespace NewLanVncViewer
             string openPath = path;
             btnOpen.Click += delegate
             {
+                // UI-12: 可执行/脚本/快捷方式必须经显式二次确认（默认选否）才允许打开执行。
+                if (ChatFiles.NeedsConfirm(Path.GetFileName(openPath), 0) &&
+                    MessageBox.Show(this,
+                        "「" + Path.GetFileName(openPath) + "」属于可执行或脚本文件，直接打开会执行其中代码。\r\n确定要打开吗？",
+                        "安全确认", MessageBoxButton.YesNo, MessageBoxImage.Warning,
+                        MessageBoxResult.No) != MessageBoxResult.Yes)
+                    return;
                 ShellLauncher.OpenFile(openPath);
             };
             actions.Children.Add(btnOpen);
@@ -593,6 +704,7 @@ namespace NewLanVncViewer
 
             TextBlock body = new TextBlock();
             body.Text = text;
+            body.Foreground = NewLanVnc.Theme.Brush("text");
             body.TextWrapping = TextWrapping.Wrap;
             body.Margin = new Thickness(0, 3, 0, 0);
             sp.Children.Add(body);
@@ -695,6 +807,7 @@ namespace NewLanVncViewer
                 string firstError = null;
                 foreach (string d in dirs)
                 {
+                    if (windowClosed || peerClosed) break;
                     string zip = null;
                     try
                     {
@@ -712,88 +825,147 @@ namespace NewLanVncViewer
                         if (firstError == null) firstError = Path.GetFileName(d) + "：" + e.Message;
                     }
                 }
-                Dispatcher.BeginInvoke((Action)delegate
+                if (windowClosed || peerClosed)
                 {
-                    foreach (string z in zips) tempFiles.Add(z);
-                    List<string> all = new List<string>(files);
-                    all.AddRange(zips);
-                    if (all.Count > 0) SendFilesNow(all);
-                    if (firstError != null)
-                        statusText.Text = "已跳过 " + (dirs.Count - zips.Count) + " 个文件夹（" + firstError + "）";
-                    else
-                        statusText.Text = "已打包 " + zips.Count + " 个 zip 并加入发送队列";
-                });
+                    DeleteTempZips(zips);
+                    return;
+                }
+                try
+                {
+                    Dispatcher.BeginInvoke((Action)delegate
+                    {
+                        // UI-12: 窗口已关或对端已断时立即清理所有已打包临时 zip，杜绝 %TEMP%\nlv5_pack_*.zip 泄漏。
+                        if (windowClosed || peerClosed)
+                        {
+                            DeleteTempZips(zips);
+                            return;
+                        }
+                        foreach (string z in zips) tempFiles.Add(z);
+                        List<string> all = new List<string>(files);
+                        all.AddRange(zips);
+                        if (all.Count > 0) SendFilesNow(all);
+                        if (firstError != null)
+                            statusText.Text = "已跳过 " + (dirs.Count - zips.Count) + " 个文件夹（" + firstError + "）";
+                        else
+                            statusText.Text = "已打包 " + zips.Count + " 个 zip 并加入发送队列";
+                    });
+                }
+                catch (Exception)
+                {
+                    DeleteTempZips(zips);
+                }
             });
         }
 
+        static void DeleteTempZips(List<string> zips)
+        {
+            if (zips == null) return;
+            foreach (string z in zips)
+            {
+                try { if (!string.IsNullOrEmpty(z) && File.Exists(z)) File.Delete(z); }
+                catch (Exception) { }
+            }
+        }
+
+        sealed class DirWalkNode
+        {
+            public string Dir;
+            public string Prefix;
+            public int Depth;
+        }
+
         /// <summary>
-        /// 递归打包，显式跳过 junction/符号链接：ZipFile.CreateFromDirectory 会跟进去，
-        /// 既可能循环，也可能让 zip 内容与用户看到的目录不一致。
+        /// 迭代打包，显式跳过根与子节点 junction/符号链接并限制深度/文件数：
+        /// ZipFile.CreateFromDirectory 会跟进去，既可能循环，也可能让 zip 内容与用户看到的目录不一致。
         /// </summary>
         static void CreateZipSkippingLinks(string dir, string zip)
         {
+            string root = Path.GetFullPath(dir).TrimEnd('\\', '/');
+            DirectoryInfo rootDi = new DirectoryInfo(root);
+            if ((rootDi.Attributes & FileAttributes.ReparsePoint) != 0)
+                throw new InvalidOperationException("不允许打包符号链接或目录联接");
             using (FileStream fs = new FileStream(zip, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             using (System.IO.Compression.ZipArchive za = new System.IO.Compression.ZipArchive(
                 fs, System.IO.Compression.ZipArchiveMode.Create))
             {
-                string root = Path.GetFullPath(dir).TrimEnd('\\', '/');
                 AddDirToZip(za, root, Path.GetFileName(root));
             }
         }
 
         static void AddDirToZip(System.IO.Compression.ZipArchive za, string dir, string prefix)
         {
-            foreach (string f in Directory.EnumerateFiles(dir))
+            const int MaxDepth = 32;
+            const int MaxFiles = 5000;
+            Queue<DirWalkNode> q = new Queue<DirWalkNode>();
+            q.Enqueue(new DirWalkNode { Dir = dir, Prefix = prefix, Depth = 0 });
+            int count = 0;
+            while (q.Count > 0 && count < MaxFiles)
             {
-                try
+                DirWalkNode cur = q.Dequeue();
+                foreach (string f in Directory.EnumerateFiles(cur.Dir))
                 {
+                    if (count >= MaxFiles) break;
                     FileInfo fi = new FileInfo(f);
                     if ((fi.Attributes & FileAttributes.ReparsePoint) != 0) continue;
                     System.IO.Compression.ZipArchiveEntry e =
-                        za.CreateEntry(prefix + "/" + fi.Name,
+                        za.CreateEntry(cur.Prefix + "/" + fi.Name,
                             System.IO.Compression.CompressionLevel.Optimal);
                     using (Stream es = e.Open())
                     using (FileStream src = File.OpenRead(f))
                         src.CopyTo(es);
+                    count++;
                 }
-                catch (Exception) { throw; }
-            }
-            foreach (string d in Directory.EnumerateDirectories(dir))
-            {
-                DirectoryInfo di = new DirectoryInfo(d);
-                if ((di.Attributes & FileAttributes.ReparsePoint) != 0) continue;
-                AddDirToZip(za, d, prefix + "/" + di.Name);
+                if (cur.Depth >= MaxDepth) continue;
+                foreach (string d in Directory.EnumerateDirectories(cur.Dir))
+                {
+                    DirectoryInfo di = new DirectoryInfo(d);
+                    if ((di.Attributes & FileAttributes.ReparsePoint) != 0) continue;
+                    q.Enqueue(new DirWalkNode { Dir = d, Prefix = cur.Prefix + "/" + di.Name, Depth = cur.Depth + 1 });
+                }
             }
         }
 
         static long DirSize(string dir, ref bool hasExe)
         {
+            const int MaxDepth = 32;
+            const int MaxFiles = 5000;
             long total = 0;
+            int count = 0;
             try
             {
-                foreach (string f in Directory.EnumerateFiles(dir))
+                if ((File.GetAttributes(dir) & FileAttributes.ReparsePoint) != 0) return 0;
+                Queue<DirWalkNode> q = new Queue<DirWalkNode>();
+                q.Enqueue(new DirWalkNode { Dir = dir, Depth = 0 });
+                while (q.Count > 0 && count < MaxFiles)
                 {
+                    DirWalkNode cur = q.Dequeue();
                     try
                     {
-                        FileInfo fi = new FileInfo(f);
-                        if ((fi.Attributes & FileAttributes.ReparsePoint) != 0) continue;
-                        string ext = Path.GetExtension(f).ToLowerInvariant();
-                        if (ext == ".exe" || ext == ".bat" || ext == ".cmd" || ext == ".ps1" ||
-                            ext == ".vbs" || ext == ".js" || ext == ".msi" || ext == ".scr" ||
-                            ext == ".dll") hasExe = true;
-                        total += fi.Length;
-                        if (total > 4L * 1024 * 1024 * 1024) return total;
-                    }
-                    catch (Exception) { }
-                }
-                foreach (string d in Directory.EnumerateDirectories(dir))
-                {
-                    try
-                    {
-                        DirectoryInfo di = new DirectoryInfo(d);
-                        if ((di.Attributes & FileAttributes.ReparsePoint) != 0) continue;
-                        total += DirSize(d, ref hasExe);
-                        if (total > 4L * 1024 * 1024 * 1024) return total;
+                        foreach (string f in Directory.EnumerateFiles(cur.Dir))
+                        {
+                            if (count >= MaxFiles) break;
+                            try
+                            {
+                                FileInfo fi = new FileInfo(f);
+                                if ((fi.Attributes & FileAttributes.ReparsePoint) != 0) continue;
+                                count++;
+                                if (ChatFiles.NeedsConfirm(fi.Name, 0)) hasExe = true;
+                                total += fi.Length;
+                                if (total > 4L * 1024 * 1024 * 1024) return total;
+                            }
+                            catch (Exception) { }
+                        }
+                        if (cur.Depth >= MaxDepth) continue;
+                        foreach (string d in Directory.EnumerateDirectories(cur.Dir))
+                        {
+                            try
+                            {
+                                DirectoryInfo di = new DirectoryInfo(d);
+                                if ((di.Attributes & FileAttributes.ReparsePoint) != 0) continue;
+                                q.Enqueue(new DirWalkNode { Dir = d, Depth = cur.Depth + 1 });
+                            }
+                            catch (Exception) { }
+                        }
                     }
                     catch (Exception) { }
                 }

@@ -24,6 +24,8 @@ namespace NewLanVnc
         public ClipboardHub Clipboard { get; private set; }
         public ChatHub Chat { get; private set; }
         public DisplayHub Display { get; private set; }
+        public Collab.CollabHub Collab { get; private set; }
+        public AppShare.AppShareHub AppShare { get; private set; }
         SafeProcess proc;
         int? pid;
         int gen;
@@ -38,6 +40,8 @@ namespace NewLanVnc
             Port = RegStore.ReadPort();
             Clipboard = new ClipboardHub();
             Display = new DisplayHub();
+            Collab = new Collab.CollabHub();
+            AppShare = new AppShare.AppShareHub();
             string receiveDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads", "LAN-VNC接收");
             Chat = new ChatHub(receiveDir);
         }
@@ -116,6 +120,9 @@ namespace NewLanVnc
                 tunnel.SetClipboardHub(Clipboard);
                 tunnel.SetChatHub(Chat);
                 tunnel.SetDisplayHub(Display);
+                tunnel.SetCollabHub(Collab);
+                tunnel.SetAppShareHub(AppShare);
+                AppShare.EnsureMcp(true);
 
                 RegStore.WriteSettings(Port, enginePort, Password);
                 SafeProcess started = SafeProcess.StartHidden(engine, "-run");
@@ -196,6 +203,8 @@ namespace NewLanVnc
         void GracefulStop()
         {
             try { if (Display != null) Display.StopAll(); } catch (Exception) { }
+            try { if (Collab != null) Collab.StopAll(); } catch (Exception) { }
+            try { if (AppShare != null) AppShare.StopAll(); } catch (Exception) { }
             tunnel.Stop();
             int enginePort = EnginePort;
             try
@@ -233,6 +242,9 @@ namespace NewLanVnc
             // 这里必须显式踢掉，才能兑现"改密码立即断开所有远程会话"。
             try { if (Chat != null) Chat.KickAll(); } catch (Exception) { }
             try { if (Clipboard != null) Clipboard.KickAll(); } catch (Exception) { }
+            try { if (Display != null) Display.StopAll(); } catch (Exception) { }
+            try { if (Collab != null) Collab.StopAll(); } catch (Exception) { }
+            try { if (AppShare != null) AppShare.StopAll(); } catch (Exception) { }
             int g;
             lock (lk) g = gen;
             Task.Run((Action)delegate

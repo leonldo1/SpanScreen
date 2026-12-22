@@ -42,17 +42,30 @@ namespace NewLanVnc
                 return 0;
             }
             int session = Process.GetCurrentProcess().SessionId;
+            // AG-09: 优先打开由 SYSTEM 服务预建的跨会话 Global\ 退出事件（只读 Synchronize），
+            // 确保 Session 0 停服/改密可立即唤醒用户会话助手退出；非服务直启时回退 Local\ 事件。
             try
             {
-                ExitEvent = new EventWaitHandle(false, EventResetMode.ManualReset,
-                    "Local\\NewLanVncAgentExit_" + session);
+                ExitEvent = EventWaitHandle.OpenExisting(
+                    AgentLauncher.GlobalExitEventName(session),
+                    System.Security.AccessControl.EventWaitHandleRights.Synchronize);
             }
-            catch (Exception) { }
+            catch (Exception)
+            {
+                try
+                {
+                    ExitEvent = new EventWaitHandle(false, EventResetMode.ManualReset,
+                        AgentLauncher.LocalExitEventName(session));
+                }
+                catch (Exception) { }
+            }
             IntPtr mutex = NativeMethods.CreateMutexW(IntPtr.Zero, false, "Local\\VncAssistAgent_" + session);
             if (Marshal.GetLastWin32Error() == 183) return 0;
 
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
+            // UI-09: 服务会话助手同样会弹出聊天窗与扩展屏接收窗，必须加载用户主题偏好并监听系统深浅色切换。
+            Theme.Install();
             using (AgentContext context = new AgentContext())
             {
                 Application.Run(context);
@@ -105,6 +118,9 @@ namespace NewLanVnc
         readonly ChatHub chat;
         readonly ClipboardHub clip;
         readonly DisplayHub display;
+        readonly Collab.CollabHub collab;
+        readonly AppShare.AppShareHub appShare;
+        readonly Audio.AudioHostHub audio;
         readonly System.Windows.Forms.Timer clipTimer;
         readonly System.Windows.Forms.Timer statusTimer;
         readonly NotifyIcon tray;
@@ -136,6 +152,23 @@ namespace NewLanVnc
             chat = new ChatHub(receiveDir);
             clip = new ClipboardHub();
             display = new DisplayHub();
+            collab = new Collab.CollabHub();
+            appShare = new AppShare.AppShareHub();
+            appShare.EnsureMcp(true);
+            audio = new Audio.AudioHostHub();
+            // P2-52: 若会话助手是在锁屏/安全桌面下按需拉起的，启动时立即同步锁屏态，不漏掉初始锁屏保护
+            try
+            {
+                if (LogonChatLauncher.IsSecureDesktopSession(Process.GetCurrentProcess().SessionId))
+                    audio.SetSessionLocked(true);
+            }
+            catch (Exception) { }
+            // 重启或异常退出后若系统自动挂回了无主的 MttVDD 幽灵副屏，静默清扫。
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try { Thread.Sleep(1200); NewLanVncViewer.VddController.CleanupOrphanedDisplay(); }
+                catch (Exception) { }
+            });
             chat.FileReceived += delegate(string name, string path)
             {
                 try
@@ -165,12 +198,22 @@ namespace NewLanVnc
                 try { tray.Visible = false; tray.Visible = true; } catch (Exception) { }
             });
 
+            // AG-20: 先启动本地监听线程再异步查状态，避免冷启动时 RefreshStatus 阻塞拖慢首次接流。
+            listenThread = new Thread(ListenLoop);
+            listenThread.IsBackground = true;
+            listenThread.Start();
+
             // 剩余时间从服务端查（环境变量在进程启动后固化，不能反映「延长」）。
             statusTimer = new System.Windows.Forms.Timer();
             statusTimer.Interval = 60000;
             statusTimer.Tick += delegate { RefreshStatus(); };
             statusTimer.Start();
-            RefreshStatus();
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                string resp = ControlQuery("STATUS");
+                try { sync.BeginInvoke((Action)delegate { ApplyStatusResponse(resp); }); }
+                catch (Exception) { }
+            });
 
             Microsoft.Win32.SystemEvents.SessionSwitch += OnSessionSwitch;
 
@@ -178,10 +221,6 @@ namespace NewLanVnc
             clipTimer.Interval = 500;
             clipTimer.Tick += delegate { clip.Poll(); };
             clipTimer.Start();
-
-            listenThread = new Thread(ListenLoop);
-            listenThread.IsBackground = true;
-            listenThread.Start();
 
             Thread exitWatch = new Thread(delegate()
             {
@@ -213,22 +252,54 @@ namespace NewLanVnc
             try { ShellLauncher.OpenFile(Application.ExecutablePath); } catch (Exception) { }
         }
 
-        /// <summary>向服务查询本机控制通道（回环 + Agent 令牌）。失败返回 null。</summary>
+        /// <summary>向服务查询本机控制通道（回环 + 双向 HMAC，AG-01 先验服务端证明再发命令）。失败返回 null。</summary>
         static string ControlQuery(string cmd)
         {
             try
             {
+                string token = AgentHost.AgentToken;
+                if (string.IsNullOrEmpty(token) || string.IsNullOrEmpty(cmd)) return null;
                 using (TcpClient c = new TcpClient())
                 {
                     IAsyncResult ar = c.BeginConnect(IPAddress.Loopback, AssistControl.Port, null, null);
                     if (!ar.AsyncWaitHandle.WaitOne(1500) || !c.Connected) return null;
+                    c.EndConnect(ar);
+                    c.NoDelay = true;
                     c.ReceiveTimeout = 2000;
+                    c.SendTimeout = 2000;
                     using (NetworkStream s = c.GetStream())
-                    using (StreamWriter w = new StreamWriter(s, new UTF8Encoding(false)) { AutoFlush = true })
-                    using (StreamReader r = new StreamReader(s, Encoding.UTF8))
                     {
-                        w.WriteLine(AgentHost.AgentToken + " " + cmd);
-                        return r.ReadLine();
+                        byte[] clientNonce = AgentAuth.NewNonce();
+                        s.Write(clientNonce, 0, clientNonce.Length);
+                        s.Flush();
+
+                        byte[] serverNonce = new byte[AgentAuth.NonceSize];
+                        AgentAuth.ReadExact(s, serverNonce, serverNonce.Length);
+                        byte[] serverProof = new byte[AgentAuth.ProofSize];
+                        AgentAuth.ReadExact(s, serverProof, serverProof.Length);
+                        if (!AgentAuth.Equal(serverProof, AgentAuth.Proof(token, "ctrl-server", serverNonce, clientNonce)))
+                        {
+                            Log.Info("assist control client: bad server proof");
+                            return null;
+                        }
+
+                        byte[] clientProof = AgentAuth.Proof(token, "ctrl-client", serverNonce, clientNonce);
+                        byte[] cmdBytes = Encoding.UTF8.GetBytes(cmd);
+                        if (cmdBytes.Length > 256) return null;
+                        s.Write(clientProof, 0, clientProof.Length);
+                        s.WriteByte((byte)(cmdBytes.Length >> 8));
+                        s.WriteByte((byte)cmdBytes.Length);
+                        s.Write(cmdBytes, 0, cmdBytes.Length);
+                        s.Flush();
+
+                        byte[] lenBuf = new byte[2];
+                        AgentAuth.ReadExact(s, lenBuf, 2);
+                        int respLen = (lenBuf[0] << 8) | lenBuf[1];
+                        if (respLen < 0 || respLen > 4096) return null;
+                        if (respLen == 0) return "";
+                        byte[] respBytes = new byte[respLen];
+                        AgentAuth.ReadExact(s, respBytes, respLen);
+                        return Encoding.UTF8.GetString(respBytes);
                     }
                 }
             }
@@ -240,7 +311,11 @@ namespace NewLanVnc
 
         void RefreshStatus()
         {
-            string resp = ControlQuery("STATUS");
+            ApplyStatusResponse(ControlQuery("STATUS"));
+        }
+
+        void ApplyStatusResponse(string resp)
+        {
             if (resp == null || !resp.StartsWith("ok"))
             {
                 // 连续两次查不到（约 2 分钟）说明服务已停：助手必须退出，不能残留托盘。
@@ -286,6 +361,15 @@ namespace NewLanVnc
             }
         }
 
+        static bool TryParseRemaining(string resp, out long remain)
+        {
+            remain = 0;
+            if (string.IsNullOrEmpty(resp)) return false;
+            int idx = resp.IndexOf("remaining=", StringComparison.Ordinal);
+            if (idx < 0) return false;
+            return long.TryParse(resp.Substring(idx + "remaining=".Length).Trim(), out remain);
+        }
+
         /// <summary>延长 24 小时（整个会话只允许一次），成功后刷新托盘倒计时。</summary>
         void ExtendAssist()
         {
@@ -293,6 +377,14 @@ namespace NewLanVnc
             if (resp != null && resp.StartsWith("ok"))
             {
                 warnedExpiry = false;   // 延长后重新具备"到期前 10 分钟"提醒能力
+                // UI-15: 同步刷新当前用户工作台的本地 assist-info 到期时间，避免主界面倒计时停滞
+                try
+                {
+                    long remSec;
+                    if (TryParseRemaining(resp, out remSec) && remSec > 0)
+                        NewLanVnc.Entry.AssistService.SyncExtendedInfo(remSec);
+                }
+                catch (Exception) { }
                 MessageBox.Show("已延长 24 小时（本次会话仅可延长一次）。", "延长成功",
                     MessageBoxButtons.OK, MessageBoxIcon.Information);
                 RefreshStatus();
@@ -312,6 +404,8 @@ namespace NewLanVnc
             string resp = ControlQuery("STOP");
             if (resp != null && resp.StartsWith("ok"))
             {
+                // VS-04: 托盘停服时同步清掉当前用户 HKCU 中的三类免弹窗授权
+                try { DisplayConsent.ClearAllAssistConsents(); } catch (Exception) { }
                 try { tray.ShowBalloonTip(3000, "已停止协助", "远程连接已断开。", ToolTipIcon.Info); } catch (Exception) { }
                 Thread.Sleep(800);
                 ExitThread();
@@ -335,7 +429,8 @@ namespace NewLanVnc
                     while (running)
                     {
                         TcpClient client = listener.AcceptTcpClient();
-                        if (Interlocked.Increment(ref activeClients) > 4)
+                        // VN-03: v6 多功能并发（看屏+聊天+剪贴板+扩展屏+协同3路+应用共享2路+闪断重连）需要更高配额
+                        if (Interlocked.Increment(ref activeClients) > 32)
                         {
                             Interlocked.Decrement(ref activeClients);
                             try { client.Close(); } catch (Exception) { }
@@ -391,9 +486,8 @@ namespace NewLanVnc
 
                 int type = s.ReadByte();
                 client.ReceiveTimeout = 0;
-                // 聊天发送在用户会话 UI 线程同步写（点「发送」直接写 socket），必须有写超时兜底，
-                // 否则对端"活着但不读"会冻住被控端界面；剪贴板走后台队列，给更宽的上限。
-                client.SendTimeout = type == 1 ? 10000 : 60000;
+                // N01-1: 聊天通道对端弹出 25 秒高危确认窗期间读线程暂停，写超时须大于确认时限（45s）
+                client.SendTimeout = type == 1 ? 45000 : 60000;
                 if (type == 1)
                 {
                     chat.Handle(s);
@@ -405,6 +499,36 @@ namespace NewLanVnc
                 else if (type == 3)
                 {
                     display.Handle(s);
+                }
+                else if (type == Collab.CollabProtocol.AgentChannelCtrl)
+                {
+                    client.SendTimeout = 0;
+                    collab.HandleControl(s);
+                }
+                else if (type == Collab.CollabProtocol.AgentChannelVidAb)
+                {
+                    client.SendTimeout = 0;
+                    collab.HandleVideoStream(s, true);
+                }
+                else if (type == Collab.CollabProtocol.AgentChannelVidBa)
+                {
+                    client.SendTimeout = 0;
+                    collab.HandleVideoStream(s, false);
+                }
+                else if (type == AppShare.AppShareProtocol.AgentChannelCtrl)
+                {
+                    client.SendTimeout = 0;
+                    appShare.HandleControl(s);
+                }
+                else if (type == AppShare.AppShareProtocol.AgentChannelVid)
+                {
+                    client.SendTimeout = 0;
+                    appShare.HandleVideo(s);
+                }
+                else if (type == Audio.AudioProtocol.AgentChannel)
+                {
+                    client.SendTimeout = 0;
+                    audio.Handle(s);
                 }
             }
             catch (Exception) { }
@@ -419,6 +543,22 @@ namespace NewLanVnc
             if (e.Reason == Microsoft.Win32.SessionSwitchReason.SessionLock)
             {
                 try { if (display != null) display.StopAll(); } catch (Exception) { }
+                try { if (collab != null) collab.StopAll(); } catch (Exception) { }
+                try { if (appShare != null) appShare.StopAll(); } catch (Exception) { }
+                // P2-52: 锁屏后置位音频锁屏挂起态并立即停音，防止远端重连绕过 StopAll 继续窃听
+                try { if (audio != null) audio.SetSessionLocked(true); } catch (Exception) { }
+                return;
+            }
+            if (e.Reason == Microsoft.Win32.SessionSwitchReason.SessionUnlock)
+            {
+                // CA-17: 解锁恢复本地 16099 HTTP MCP 监听；解除音频锁屏挂起态；同时清扫无主 MttVDD 幽灵副屏
+                try { if (audio != null) audio.SetSessionLocked(false); } catch (Exception) { }
+                try { if (appShare != null) appShare.EnsureMcp(true); } catch (Exception) { }
+                ThreadPool.QueueUserWorkItem(delegate
+                {
+                    try { Thread.Sleep(1500); NewLanVncViewer.VddController.CleanupOrphanedDisplay(); }
+                    catch (Exception) { }
+                });
                 return;
             }
             if (e.Reason == Microsoft.Win32.SessionSwitchReason.SessionLogoff ||
@@ -434,6 +574,9 @@ namespace NewLanVnc
         {
             running = false;
             try { if (display != null) display.StopAll(); } catch (Exception) { }
+            try { if (collab != null) collab.StopAll(); } catch (Exception) { }
+            try { if (appShare != null) appShare.StopAll(); } catch (Exception) { }
+            try { if (audio != null) audio.StopAll(); } catch (Exception) { }
             try { chat.CloseUi(); } catch (Exception) { }
             UiDispatcher.SetPoster(null);
             try { Microsoft.Win32.SystemEvents.SessionSwitch -= OnSessionSwitch; } catch (Exception) { }

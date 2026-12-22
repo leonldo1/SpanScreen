@@ -16,18 +16,26 @@ namespace NewLanVncViewer
         DisplayLink link;
         TcpClient engineTcp;
         NativeProcess watchdog;
+        VddLease vddLease;
+        bool vddOwned;
+        NativeMediaLock.Slot captureSlot;
         Thread videoThread;
         Thread cursorThread;
         volatile bool cursorRun;
-        bool stopping;
-        readonly object captureLock = new object();
+        volatile bool stopping;
+        int stopFlag;
+        readonly object cursorGeomLock = new object();
+        System.Drawing.Rectangle cursorRegion;
+        double cursorScaleLive = 1.0;
+        // 复用进程级 NativeMediaLock.CaptureCallLock，消除跨模块并发踩踏 C++ 单例（DN-01 / CA-07）
+        static object CaptureLock { get { return NativeMediaLock.CaptureCallLock; } }
         volatile int stillThresholdMs = 800;
 
-        /// <summary>5.6.8：PNG 网络发送的后台状态；同一时刻只允许一张在途。</summary>
+        /// <summary>5.6.8：PNG 网络发送的后台状态；同一时刻只允许一张在途（去除 volatile 消除 CS0420）。</summary>
         sealed class StillSendState
         {
             public readonly byte[] Buffer = new byte[12 * 1024 * 1024];
-            public volatile int Sending;
+            public int Sending;
             public volatile int Done;
             public volatile int Ok;
             public volatile int Canceled;
@@ -52,12 +60,23 @@ namespace NewLanVncViewer
             HostEngine e = new HostEngine();
             TcpClient tcp = null;
             NativeProcess wd = null;
+            VddLease lease = null;
+            NativeMediaLock.Slot capSlot = null;
             bool ok = false;
             // 只有本次确实动过虚拟屏（排屏/改分辨率）才允许在失败时 DisableDisplay；
             // 对方还没授权就失败时，不能把本机原本已启用的虚拟屏关掉（S7）。
             bool vddTouched = false;
             try
             {
+                // VS-03: 跨进程虚拟屏租约互斥，防止与多屏协同/应用共享互拆唯一 MttVDD
+                string leaseErr;
+                lease = VddLease.TryAcquire("扩展屏", out leaseErr);
+                if (lease == null)
+                {
+                    error = string.IsNullOrEmpty(leaseErr) ? "虚拟显示器正被其他会话占用" : leaseErr;
+                    return false;
+                }
+
                 if (!l.QueryVideo(host, port, password, out error))
                 {
                     // 对端不支持 HELLO 2：重连回落 HELLO 1（TightVNC 引擎）。
@@ -71,6 +90,20 @@ namespace NewLanVncViewer
                     error = "NEED_DRIVER";
                     return false;
                 }
+                string wakeErr;
+                if (!VddController.EnsureDeviceEnabledForUse(true, out wakeErr))
+                {
+                    error = string.IsNullOrEmpty(wakeErr) ? "虚拟显示设备当前处于禁用状态，请启用后再试" : wakeErr;
+                    return false;
+                }
+                // DN-06: 先把看门狗挂上再激活/修改虚拟屏，防止排屏阶段崩溃残留幽灵副屏！
+                try
+                {
+                    int pid = System.Diagnostics.Process.GetCurrentProcess().Id;
+                    string self = System.Diagnostics.Process.GetCurrentProcess().MainModule.FileName;
+                    wd = NativeProcess.Start(self, "--vdd-watchdog " + pid);
+                }
+                catch (Exception ex) { Log.Write("extension watchdog: " + ex.Message); }
                 // 没有实现每显示器 DPI 时，高 DPI 笔记本按“逻辑分辨率”建虚拟屏，
                 // 避免主机 100% 缩放下字小到看不清；接收端再放大到物理分辨率。
                 int logicalW = l.PeerWidth;
@@ -144,126 +177,165 @@ namespace NewLanVncViewer
                     return false;
                 }
 
-                // 先把看门狗挂上：之后任何一步失败/控制端崩溃，都能把虚拟屏关掉。
-                try
-                {
-                    int pid = System.Diagnostics.Process.GetCurrentProcess().Id;
-                    string self = System.Diagnostics.Process.GetCurrentProcess().MainModule.FileName;
-                    wd = NativeProcess.Start(self, "--vdd-watchdog " + pid);
-                }
-                catch (Exception ex) { Log.Write("extension watchdog: " + ex.Message); }
-
                 // 5A/5B：B 支持 HELLO 2 时优先走单屏 DXGI 视频，不再启动本机 TightVNC 引擎。
                 if (l.PeerVideo)
                 {
-                    System.Drawing.Rectangle? vddWin = VddController.GetVddBounds();
-                    if (vddWin == null) { error = "找不到虚拟屏显示区域"; return false; }
-                    // VDD 刚经历 DPI/模式切换，DXGI duplication 需要等显示栈稳定；
-                    // 立即 AcquireNextFrame 会拿到 DXGI_ERROR_ACCESS_LOST（实测 rc=-2）。
-                    Thread.Sleep(1000);
-                    link = l;
-                    watchdog = wd;
-                    l.Disconnected += delegate
+                    string capBusy;
+                    capSlot = NativeMediaLock.TryAcquireCapture("扩展屏", out capBusy);
+                    if (capSlot == null)
                     {
-                        if (stopping) return;
-                        string reason = "扩展屏连接已断开";
-                        try { Stop(); } catch (Exception) { }
-                        Action<string> h = Lost;
-                        if (h != null) { try { h(reason); } catch (Exception) { } }
-                    };
-                    ManualResetEvent ready = new ManualResetEvent(false);
-                    int vrc = -1;
-                    string verr = "";
-                    videoThread = new Thread(delegate()
+                        Log.Write("extension dxgi capture busy by " + capBusy + ", fallback engine");
+                    }
+                    else
                     {
-                        try
+                        System.Drawing.Rectangle? vddWin = VddController.GetVddBounds();
+                        if (vddWin == null) { error = "找不到虚拟屏显示区域"; return false; }
+                        // VDD 刚经历 DPI/模式切换，DXGI duplication 需要等显示栈稳定；
+                        // 立即 AcquireNextFrame 会拿到 DXGI_ERROR_ACCESS_LOST（实测 rc=-2）。
+                        Thread.Sleep(1000);
+                        link = l;
+                        watchdog = wd;
+                        vddLease = lease;
+                        vddOwned = vddTouched;
+                        captureSlot = capSlot;
+                        Action onDisc = delegate
                         {
-                            // DXGI/D3D11 对象必须在同一个线程 Start/Frame；
-                            // 跨线程 AcquireNextFrame 会返回 -2（实测）。
-                            // 光标按“帧宽相对笔记本物理宽”的比例烘焙：原生 2160 帧 2×，
-                            // 1080 回退帧 1×（接收端再 2× 放大），不会变成 4× 巨鼠。
-                            double cursorScale = (l.PeerDpi / 100.0) * vddWin.Value.Width /
-                                Math.Max(1, l.PeerWidth);
-                            bool h264 = l.PeerH264;
-                            int rc = -1;
-                            // 同一进程可能先后连新旧 B；先恢复“烘焙光标”，
-                            // 只有对端支持独立光标时才关闭。
-                            DxgiCapture.SetCursorCompose(true);
-                            lock (captureLock)
+                            if (stopping) return;
+                            string reason = "扩展屏连接已断开";
+                            try { Stop(); } catch (Exception) { }
+                            Action<string> h = Lost;
+                            if (h != null) { try { h(reason); } catch (Exception) { } }
+                        };
+                        l.Disconnected += onDisc;
+                        ManualResetEvent ready = new ManualResetEvent(false);
+                        int videoAborted = 0;
+                        int vrc = -1;
+                        string verr = "";
+                        videoThread = new Thread(delegate()
+                        {
+                            try
                             {
-                                if (h264)
+                                double cursorScale = (l.PeerDpi / 100.0) * vddWin.Value.Width /
+                                    Math.Max(1, l.PeerWidth);
+                                lock (cursorGeomLock) { cursorRegion = vddWin.Value; cursorScaleLive = cursorScale; }
+                                bool h264 = l.PeerH264;
+                                int rc = -1;
+                                lock (CaptureLock)
                                 {
-                                    // 5B：Intel QSV H.264（24Mbps，30fps，GOP=60 低延迟）。
-                                    rc = DxgiCapture.StartH264(vddWin.Value.Left, vddWin.Value.Top,
-                                        vddWin.Value.Width, vddWin.Value.Height, 24000000,
-                                        cursorScale);
-                                    if (rc != 0)
+                                    DxgiCapture.SetCursorCompose(true);
+                                    if (h264)
                                     {
-                                        Log.Write("h264 capture start rc=" + rc + ", fallback jpeg");
-                                        h264 = false;
+                                        rc = DxgiCapture.StartH264(vddWin.Value.Left, vddWin.Value.Top,
+                                            vddWin.Value.Width, vddWin.Value.Height, 24000000,
+                                            cursorScale);
+                                        if (rc != 0)
+                                        {
+                                            Log.Write("h264 capture start rc=" + rc + ", fallback jpeg");
+                                            h264 = false;
+                                        }
                                     }
+                                    if (!h264)
+                                        rc = DxgiCapture.Start(vddWin.Value.Left, vddWin.Value.Top,
+                                            vddWin.Value.Width, vddWin.Value.Height, 80,
+                                            cursorScale);
                                 }
-                                if (!h264)
-                                    rc = DxgiCapture.Start(vddWin.Value.Left, vddWin.Value.Top,
-                                        vddWin.Value.Width, vddWin.Value.Height, 80,
-                                        cursorScale);
-                            }
-                            // 原生采集器用 2 表示“找不到输出”。不能把这个值直接当 vrc：
-                            // 外层用 vrc==2 表示 H.264 启动成功，两者会撞车（S8）。
-                            if (rc != 0) { verr = "DXGI 采集启动失败 rc=" + rc; vrc = -4; return; }
-                            string err;
-                            if (!l.StartVideo(vddWin.Value.Width, vddWin.Value.Height,
-                                h264 ? 2 : 1, out err))
-                            {
-                                verr = err;
-                                vrc = -2;
-                                DxgiCapture.Stop();
-                                return;
-                            }
-                            vrc = h264 ? 2 : 0;
-                            if (h264)
-                                Log.Write("h264 encoder " + DxgiCapture.EncoderInfo());
-                            // 5.7.0：B 支持独立光标时，采集帧不再烘焙光标；
-                            // 光标由 60fps 小包单独发送，静止 PNG 期间也能移动。
-                            if (l.PeerCursor)
-                            {
-                                if (DxgiCapture.SetCursorCompose(false))
+                                if (rc != 0) { verr = "DXGI 采集启动失败 rc=" + rc; vrc = -4; return; }
+                                if (Interlocked.CompareExchange(ref videoAborted, 0, 0) != 0 || stopping)
                                 {
-                                    cursorRun = true;
-                                    cursorThread = new Thread(delegate()
-                                    {
-                                        CursorLoop(vddWin.Value, cursorScale);
-                                    });
-                                    cursorThread.IsBackground = true;
-                                    cursorThread.Start();
+                                    lock (CaptureLock) DxgiCapture.Stop();
+                                    return;
                                 }
-                                else Log.Write("cursor overlay: compose disable failed");
+                                string err;
+                                if (!l.StartVideo(vddWin.Value.Width, vddWin.Value.Height,
+                                    h264 ? 2 : 1, out err))
+                                {
+                                    verr = err;
+                                    vrc = -2;
+                                    lock (CaptureLock) DxgiCapture.Stop();
+                                    return;
+                                }
+                                if (Interlocked.CompareExchange(ref videoAborted, 0, 0) != 0 || stopping)
+                                {
+                                    lock (CaptureLock) DxgiCapture.Stop();
+                                    return;
+                                }
+                                vrc = h264 ? 2 : 0;
+                                if (h264)
+                                    Log.Write("h264 encoder " + DxgiCapture.EncoderInfo());
+                                if (l.PeerCursor)
+                                {
+                                    bool disabledCompose;
+                                    lock (CaptureLock) disabledCompose = DxgiCapture.SetCursorCompose(false);
+                                    if (disabledCompose)
+                                    {
+                                        cursorRun = true;
+                                        cursorThread = new Thread(CursorLoop);
+                                        cursorThread.IsBackground = true;
+                                        cursorThread.Start();
+                                    }
+                                    else Log.Write("cursor overlay: compose disable failed");
+                                }
                             }
+                            catch (Exception ex) { verr = ex.Message; vrc = -3; }
+                            finally { ready.Set(); }
+                            if (Interlocked.CompareExchange(ref videoAborted, 0, 0) != 0 || stopping) return;
+                            try
+                            {
+                                if (vrc == 2) VideoLoopH264();
+                                else if (vrc == 0) VideoLoop();
+                            }
+                            finally
+                            {
+                                // DN-01: 在初始化 COM 的同一 videoThread 上回收 DXGI 采集，避免跨线程 CoUninitialize 破坏 WPF STA。
+                                lock (CaptureLock)
+                                {
+                                    try { DxgiCapture.StillCancel(); } catch (Exception) { }
+                                    try { DxgiCapture.Stop(); } catch (Exception) { }
+                                }
+                            }
+                        });
+                        videoThread.IsBackground = true;
+                        videoThread.Start();
+                        bool signaled = ready.WaitOne(10000);
+                        if (signaled && (vrc == 0 || vrc == 2))
+                        {
+                            Active = true;
+                            ok = true;
+                            Log.Write(string.Format(
+                                "extension video active codec={0} peer={1} region={2},{3} {4}x{5}",
+                                vrc == 2 ? "h264" : "jpeg", PeerText, vddWin.Value.X,
+                                vddWin.Value.Y, vddWin.Value.Width, vddWin.Value.Height));
+                            return true;
                         }
-                        catch (Exception ex) { verr = ex.Message; vrc = -3; }
-                        finally { ready.Set(); }
-                        if (vrc == 2) VideoLoopH264();
-                        else if (vrc == 0) VideoLoop();
-                    });
-                    videoThread.IsBackground = true;
-                    videoThread.Start();
-                    ready.WaitOne(10000);
-                    if (vrc == 0 || vrc == 2)
-                    {
-                        Active = true;
-                        ok = true;
-                        Log.Write(string.Format(
-                            "extension video active codec={0} peer={1} region={2},{3} {4}x{5}",
-                            vrc == 2 ? "h264" : "jpeg", PeerText, vddWin.Value.X,
-                            vddWin.Value.Y, vddWin.Value.Width, vddWin.Value.Height));
-                        return true;
+                        // DN-09: 视频就绪超时或失败回退 RFB 前，必须彻底终止原 videoThread 并重建独立 DisplayLink，
+                        // 绝不可让残留 videoThread 与 RFB 回退并发混写同一 SslStream！
+                        Interlocked.Exchange(ref videoAborted, 1);
+                        l.Disconnected -= onDisc;
+                        try { l.Close(); } catch (Exception) { }
+                        try { if (videoThread != null) videoThread.Join(3000); } catch (Exception) { }
+                        videoThread = null;
+                        cursorRun = false;
+                        try { if (cursorThread != null) cursorThread.Join(500); } catch (Exception) { }
+                        cursorThread = null;
+                        lock (CaptureLock) { try { DxgiCapture.StillCancel(); DxgiCapture.Stop(); } catch (Exception) { } }
+                        try { capSlot.Dispose(); } catch (Exception) { }
+                        capSlot = null;
+                        captureSlot = null;
+                        link = null;
+                        watchdog = null;
+                        vddLease = null;
+                        vddOwned = false;
+
+                        if (signaled && vrc == -2)
+                        {
+                            error = "视频模式启动失败：" + verr;
+                            return false;
+                        }
+                        Log.Write("dxgi video start failed rc=" + vrc + " signaled=" + signaled + " " + verr + ", fallback engine");
+                        // 重建干净的 DisplayLink 走 HELLO 1 RFB 回退
+                        l = new DisplayLink();
+                        if (!l.Query(host, port, password, out error)) return false;
                     }
-                    if (vrc == -2)
-                    {
-                        error = "视频模式启动失败：" + verr;
-                        return false;
-                    }
-                    Log.Write("dxgi video start failed rc=" + vrc + " " + verr + ", fallback engine");
                 }
 
                 if (!e.Start(out error)) return false;
@@ -288,6 +360,8 @@ namespace NewLanVncViewer
                 link = l;
                 engineTcp = tcp;
                 watchdog = wd;
+                vddLease = lease;
+                vddOwned = vddTouched;
                 Active = true;
                 ok = true;
                 Log.Write(string.Format("extension active peer={0} region={1},{2} {3}x{4}",
@@ -305,22 +379,39 @@ namespace NewLanVncViewer
                 {
                     try { if (tcp != null) tcp.Close(); } catch (Exception) { }
                     try { e.Stop(); } catch (Exception) { }
-                    try { lock (captureLock) DxgiCapture.Stop(); } catch (Exception) { }
                     try { l.Close(); } catch (Exception) { }
-                    try { if (wd != null) wd.Kill(); } catch (Exception) { }
-                    if (wd != null) { try { wd.Dispose(); } catch (Exception) { } }
+                    try { if (videoThread != null) videoThread.Join(2000); } catch (Exception) { }
+                    videoThread = null;
+                    // VS-03 / CA-07: 只有本会话持有采集槽时才可调 DxgiCapture.Stop，严禁误杀其他活跃模块的采集。
+                    if (capSlot != null)
+                    {
+                        try { lock (CaptureLock) DxgiCapture.Stop(); } catch (Exception) { }
+                        try { capSlot.Dispose(); } catch (Exception) { }
+                    }
+                    captureSlot = null;
                     try { System.Threading.Thread.Sleep(250); } catch (Exception) { }
-                    if (vddTouched) { try { VddController.DisableDisplay(); } catch (Exception) { } }
+                    bool disabled = true;
+                    if (vddTouched && lease != null)
+                    {
+                        try { disabled = VddController.DisableDisplay(); } catch (Exception) { disabled = false; }
+                    }
+                    if (disabled)
+                    {
+                        try { if (wd != null) wd.Kill(); } catch (Exception) { }
+                    }
+                    if (wd != null) { try { wd.Dispose(); } catch (Exception) { } }
+                    if (lease != null) { try { lease.Dispose(); } catch (Exception) { } }
+                    vddLease = null;
+                    vddOwned = false;
                     Log.Write("extension start failed, cleaned: " + error);
                 }
             }
         }
 
-        /// <summary>5.7.0：60fps 光标小包；位置/形状变化才发，不占视频背压许可。</summary>
-        void CursorLoop(System.Drawing.Rectangle region, double scale)
+        /// <summary>5.7.0：60fps 光标小包；位置/形状变化才发，不占视频背压许可（DN-11: 动态同步重建后的区域与缩放比）。</summary>
+        void CursorLoop()
         {
             DisplayCursorSampler sampler = new DisplayCursorSampler();
-            Log.Write("cursor overlay start scale=" + scale.ToString("0.##"));
             int packets = 0, shapes = 0;
             long lastSend = 0;
             try
@@ -329,6 +420,9 @@ namespace NewLanVncViewer
                 {
                     DisplayLink l = link;
                     if (l == null || !l.Connected) break;
+                    System.Drawing.Rectangle region;
+                    double scale;
+                    lock (cursorGeomLock) { region = cursorRegion; scale = cursorScaleLive; }
                     long now = System.Diagnostics.Stopwatch.GetTimestamp();
                     bool force = lastSend == 0 ||
                         (now - lastSend) * 1000 /
@@ -401,7 +495,7 @@ namespace NewLanVncViewer
                     if (l == null || !l.Connected) break;
                     int len, w, h;
                     int rc;
-                    lock (captureLock)
+                    lock (CaptureLock)
                         rc = DxgiCapture.Frame(buf, buf.Length, out len, out w, out h, 200);
                     if (rc == 1) continue;
                     if (rc != 0) { Log.Write("dxgi video frame rc=" + rc); break; }
@@ -414,6 +508,19 @@ namespace NewLanVncViewer
             }
             catch (Exception e) { Log.Write("dxgi video loop: " + e.Message); }
             Log.Write("dxgi video loop exit");
+            // DN-07: JPEG 模式无 AckLoop，视频循环异常退出时必须主动触发 Stop() + Lost 拔除虚拟屏
+            if (!stopping) TriggerUnexpectedStop("扩展屏视频通道已断开");
+        }
+
+        void TriggerUnexpectedStop(string reason)
+        {
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                if (stopping) return;
+                try { Stop(); } catch (Exception) { }
+                Action<string> h = Lost;
+                if (h != null) { try { h(reason); } catch (Exception) { } }
+            });
         }
 
         /// <summary>
@@ -453,7 +560,7 @@ namespace NewLanVncViewer
                     int len, w, h, key, changed;
                     ulong hash;
                     int rc;
-                    lock (captureLock)
+                    lock (CaptureLock)
                         rc = DxgiCapture.FrameH264(buf, buf.Length, out len, out w, out h,
                             15, out key, out hash, out changed);
                     if (changed != 0)
@@ -461,11 +568,11 @@ namespace NewLanVncViewer
                         lastChange = DateTime.UtcNow;
                         if (stillEncoding)
                         {
-                            DxgiCapture.StillCancel();
+                            lock (CaptureLock) DxgiCapture.StillCancel();
                             stillCanceled = true;
                             Log.Write("h264 still cancel (screen changed)");
                         }
-                        if (stillSend.Sending != 0)
+                        if (Interlocked.CompareExchange(ref stillSend.Sending, 0, 0) != 0)
                         {
                             // 网络写已经发出，无法撤回；标记作废，等它写完再恢复 H.264。
                             stillSend.Canceled = 1;
@@ -475,21 +582,19 @@ namespace NewLanVncViewer
                         {
                             stillMode = false;
                             resumeDiscard = 1;
-                            lock (captureLock) DxgiCapture.ForceKeyframe();
+                            lock (CaptureLock) DxgiCapture.ForceKeyframe();
                             Log.Write("h264 resume after still");
                         }
                     }
                     // 静止检查每轮都做；PNG 编码放后台，视频线程只做快照和轮询。
                     if (!stillMode && !stillEncoding &&
-                        stillSend.Sending == 0 && stillSend.Done == 0 &&
+                        Interlocked.CompareExchange(ref stillSend.Sending, 0, 0) == 0 && stillSend.Done == 0 &&
                         DateTime.UtcNow >= stillFailUntil &&
                         (DateTime.UtcNow - lastChange).TotalMilliseconds > stillThresholdMs)
                     {
                         Log.Write("h264 still due changed=" + changed + " rc=" + rc +
                             " " + DxgiCapture.EncoderInfo() + " " +
                             DxgiCapture.EncoderTiming());
-                        // 先把本轮已取到的包发掉，再补喂一帧重复帧把编码器尾帧挤出来；
-                        // 否则最后一个字要等 800ms 后的 PNG 才出现。
                         if (rc == 0 && len > 0)
                         {
                             if (!l.SendVideoPacket(buf, len, w, h,
@@ -500,9 +605,11 @@ namespace NewLanVncViewer
                             }
                             sentThisLoop = true;
                         }
-                        int tl, tw, th, tk;
-                        int tr = DxgiCapture.FlushH264(tail, tail.Length,
-                            out tl, out tw, out th, out tk);
+                        if (stopping) break;
+                        int tl, tw, th, tk, tr;
+                        lock (CaptureLock)
+                            tr = DxgiCapture.FlushH264(tail, tail.Length,
+                                out tl, out tw, out th, out tk);
                         if (tr == 0 && tl > 0)
                         {
                             if (!l.SendVideoPacket(tail, tl, tw, th,
@@ -514,7 +621,9 @@ namespace NewLanVncViewer
                             Log.Write("h264 tail flushed " + tw + "x" + th +
                                 " bytes=" + tl + " " + DxgiCapture.EncoderTiming());
                         }
-                        int ss = DxgiCapture.StillStart();
+                        if (stopping) break;
+                        int ss;
+                        lock (CaptureLock) ss = DxgiCapture.StillStart();
                         if (ss == 0)
                         {
                             stillEncoding = true;
@@ -523,13 +632,11 @@ namespace NewLanVncViewer
                         }
                         else if (ss == 1)
                         {
-                            // 上一张已取消但后台仍在收尾：继续轮询，别卡住状态。
                             stillEncoding = true;
                             stillCanceled = true;
                         }
                         else
                         {
-                            // 缓冲不足/WIC 异常不能 30fps 重试；冷却 3 秒再试。
                             stillFailUntil = DateTime.UtcNow.AddSeconds(3);
                             Log.Write("h264 still start failed rc=" + ss +
                                 ", cooldown 3s");
@@ -537,14 +644,15 @@ namespace NewLanVncViewer
                     }
                     if (stillEncoding)
                     {
-                        int sl, sw, sh;
-                        int pr = DxgiCapture.StillPoll(still, still.Length,
-                            out sl, out sw, out sh);
+                        int sl, sw, sh, pr;
+                        lock (CaptureLock)
+                            pr = DxgiCapture.StillPoll(still, still.Length,
+                                out sl, out sw, out sh);
                         if (pr == 0)
                         {
                             stillEncoding = false;
                             bool canSend = !stillCanceled && sl > 0 &&
-                                stillSend.Sending == 0 && stillSend.Done == 0;
+                                Interlocked.CompareExchange(ref stillSend.Sending, 0, 0) == 0 && stillSend.Done == 0;
                             if (canSend)
                             {
                                 byte[] dst = sl <= stillSend.Buffer.Length
@@ -568,7 +676,6 @@ namespace NewLanVncViewer
                                         bool skipped = stillSend.Canceled != 0;
                                         try
                                         {
-                                            // 排队后、真正写 SSL 前若画面已变，直接作废。
                                             if (!skipped)
                                             {
                                                 ok = chunked
@@ -590,7 +697,7 @@ namespace NewLanVncViewer
                                                 System.Diagnostics.Stopwatch.Frequency;
                                             stillSend.Ok = ok ? 1 : 0;
                                             stillSend.Done = 1;
-                                            stillSend.Sending = 0;
+                                            Interlocked.Exchange(ref stillSend.Sending, 0);
                                             Log.Write("h264 still sent async ok=" + ok +
                                                 " skipped=" + skipped + " bytes=" + sendLen +
                                                 " ms=" + ms);
@@ -622,7 +729,7 @@ namespace NewLanVncViewer
                             else Log.Write("h264 still done rc=" + pr);
                         }
                     }
-                    if (stillSend.Sending == 0 && stillSend.Done != 0)
+                    if (Interlocked.CompareExchange(ref stillSend.Sending, 0, 0) == 0 && stillSend.Done != 0)
                     {
                         int sendOk = stillSend.Ok;
                         int sendCanceled = stillSend.Canceled;
@@ -640,38 +747,50 @@ namespace NewLanVncViewer
                     if (rc == 3) { Thread.Sleep(4); continue; }
                     if (rc == -2 || rc == -4)
                     {
-                        // 模式切换/驱动重置会让 duplication 失效；重建采集并继续同一显示通道。
-                        // 新编码器首帧是 IDR，B 端解码器可直接接上新码流。
+                        // DN-07 + DN-11: 模式切换或宿主弹 UAC 安全桌面导致 E_ACCESSDENIED (rc=5) 时持续退避重试，
+                        // 并同步更新 CursorLoop 坐标区域；彻底失败时触发 Stop() + Lost 拔屏。
                         Log.Write("dxgi h264 capture lost rc=" + rc + ", restart");
                         if (stillEncoding)
                         {
-                            DxgiCapture.StillCancel();
+                            lock (CaptureLock) DxgiCapture.StillCancel();
                             stillEncoding = false;
                             stillCanceled = false;
                         }
-                        if (stillSend.Sending != 0)
+                        if (Interlocked.CompareExchange(ref stillSend.Sending, 0, 0) != 0)
                         {
                             stillSend.Canceled = 1;
                             Log.Write("h264 still send cancel pending (restart)");
                         }
-                        lock (captureLock) DxgiCapture.Stop();
-                        Thread.Sleep(500);
-                        if (stopping) break;
-                        System.Drawing.Rectangle? v = VddController.GetVddBounds();
-                        if (v == null) { Log.Write("dxgi h264 restart: no vdd"); break; }
-                        double cs = (l.PeerDpi / 100.0) * v.Value.Width /
-                            Math.Max(1, l.PeerWidth);
-                        int sr;
-                        lock (captureLock)
-                            sr = DxgiCapture.StartH264(v.Value.Left, v.Value.Top,
-                                v.Value.Width, v.Value.Height, 24000000, cs);
-                        Log.Write("dxgi h264 restart rc=" + sr);
-                        if (sr == 0)
+                        lock (CaptureLock) DxgiCapture.Stop();
+
+                        int sr = -1;
+                        System.Drawing.Rectangle? v = null;
+                        double cs = 1.0;
+                        DateTime retryUntil = DateTime.UtcNow.AddSeconds(30);
+                        while (!stopping && l.Connected && DateTime.UtcNow < retryUntil)
+                        {
+                            Thread.Sleep(500);
+                            if (stopping || !l.Connected) break;
+                            v = VddController.GetVddBounds();
+                            if (v == null) { Log.Write("dxgi h264 restart: no vdd"); break; }
+                            cs = (l.PeerDpi / 100.0) * v.Value.Width / Math.Max(1, l.PeerWidth);
+                            lock (CaptureLock)
+                                sr = DxgiCapture.StartH264(v.Value.Left, v.Value.Top,
+                                    v.Value.Width, v.Value.Height, 24000000, cs);
+                            Log.Write("dxgi h264 restart rc=" + sr);
+                            if (sr == 0) break;
+                            // rc == 5 (E_ACCESSDENIED, UAC/锁屏安全桌面) 或暂时不可用时继续退避重试
+                            if (sr != 5 && sr != 2) break;
+                        }
+                        if (sr == 0 && v != null)
+                        {
+                            lock (cursorGeomLock) { cursorRegion = v.Value; cursorScaleLive = cs; }
                             Log.Write("h264 encoder " + DxgiCapture.EncoderInfo());
+                        }
                         if (sr != 0) break;
                         if (stopping)
                         {
-                            lock (captureLock) DxgiCapture.Stop();
+                            lock (CaptureLock) DxgiCapture.Stop();
                             break;
                         }
                         stillMode = false;
@@ -682,11 +801,10 @@ namespace NewLanVncViewer
                     if (rc != 0) { Log.Write("dxgi h264 frame rc=" + rc); break; }
                     if (sentThisLoop) continue;
                     if (stillMode ||
-                        (!l.PeerStillChunk && stillSend.Sending != 0)) continue;
+                        (!l.PeerStillChunk && Interlocked.CompareExchange(ref stillSend.Sending, 0, 0) != 0)) continue;
                     if (resumeDiscard > 0)
                     {
                         resumeDiscard--;
-                        // 只丢管道里滞留的旧 P 帧；如果第一包已经是新 IDR，必须发出去。
                         if (key == 0) continue;
                     }
                     if (!l.SendVideoPacket(buf, len, w, h, 2 | (key != 0 ? 1 : 0)))
@@ -699,13 +817,15 @@ namespace NewLanVncViewer
             catch (Exception e) { Log.Write("dxgi h264 loop: " + e.Message); }
             Log.Write("dxgi h264 loop exit " + DxgiCapture.EncoderInfo() + " " +
                 DxgiCapture.EncoderTiming());
+            // DN-07: 非主动停止退出时（如 UAC 彻底超时或采集失败）主动触发 Stop() + Lost 清理虚拟屏
+            if (!stopping) TriggerUnexpectedStop("扩展屏画面采集已中断");
         }
 
         bool SendStill(DisplayLink l, byte[] buf)
         {
             int len, w, h;
             int sr;
-            lock (captureLock)
+            lock (CaptureLock)
                 sr = DxgiCapture.Still(buf, buf.Length, out len, out w, out h);
             if (sr == 0 && len > 0)
             {
@@ -719,36 +839,59 @@ namespace NewLanVncViewer
 
         public void Stop()
         {
-            if (stopping) return;
+            if (Interlocked.Exchange(ref stopFlag, 1) != 0) return;
             stopping = true;
             Active = false;
-            try { if (videoThread != null) videoThread.Join(2000); } catch (Exception) { }
-            videoThread = null;
             cursorRun = false;
-            try { if (cursorThread != null) cursorThread.Join(500); } catch (Exception) { }
-            cursorThread = null;
-            try { lock (captureLock) DxgiCapture.Stop(); } catch (Exception) { }
-            try { if (link != null) link.Close(); } catch (Exception) { }
-            link = null;
-            try { if (engineTcp != null) engineTcp.Close(); } catch (Exception) { }
-            engineTcp = null;
-            try { if (engine != null) engine.Stop(); } catch (Exception) { }
-            engine = null;
-            // 引擎退出会卸载 screenhooks 全局钩子；等它卸完再做显示变更，
-            // 避免 Chromium/Electron 的 GPU 进程在“钩子卸载 + 拔屏”同瞬间挂起。
-            try { System.Threading.Thread.Sleep(300); } catch (Exception) { }
-            bool disabled = false;
-            try { disabled = VddController.DisableDisplay(); } catch (Exception) { }
+
+            // DN-01: 必须先关闭 link / engineTcp 打断任何阻塞的 SendVideoPacket（15s 写超时），
+            // 再 Join videoThread / cursorThread，最后才调 DxgiCapture.Stop() 释放原生 C++ 指针！
+            DisplayLink l = link; link = null;
+            try { if (l != null) l.Close(); } catch (Exception) { }
+            TcpClient et = engineTcp; engineTcp = null;
+            try { if (et != null) et.Close(); } catch (Exception) { }
+
+            Thread vt = videoThread; videoThread = null;
+            try { if (vt != null && vt != Thread.CurrentThread) vt.Join(3000); } catch (Exception) { }
+            Thread ct = cursorThread; cursorThread = null;
+            try { if (ct != null && ct != Thread.CurrentThread) ct.Join(1000); } catch (Exception) { }
+
+            NativeMediaLock.Slot slot = captureSlot; captureSlot = null;
+            if (slot != null)
+            {
+                // VS-03 / CA-07: 仅当本会话真正持有 captureSlot 时才停止 DXGI 采集，绝不误杀协同/应用共享的采集会话。
+                lock (CaptureLock)
+                {
+                    try { DxgiCapture.StillCancel(); } catch (Exception) { }
+                    try { DxgiCapture.Stop(); } catch (Exception) { }
+                }
+                try { slot.Dispose(); } catch (Exception) { }
+            }
+
+            HostEngine eng = engine; engine = null;
+            try { if (eng != null) eng.Stop(); } catch (Exception) { }
+            if (eng != null) { try { System.Threading.Thread.Sleep(300); } catch (Exception) { } }
+
+            VddLease lease = vddLease; vddLease = null;
+            bool ownsVdd = vddOwned && lease != null;
+            vddOwned = false;
+            bool disabled = true;
+            if (ownsVdd)
+            {
+                // VS-03: 仅当本会话持有 VddLease 且确实启用过 VDD 时才禁用虚拟屏，否则会强拆其他活跃会话的虚拟屏。
+                disabled = false;
+                try { disabled = VddController.DisableDisplay(); } catch (Exception) { }
+            }
             if (disabled)
             {
                 try { if (watchdog != null) watchdog.Kill(); } catch (Exception) { }
             }
             else if (watchdog != null)
             {
-                // 保留看门狗：控制端退出后它还会再尝试禁用虚拟屏，避免窗口掉进黑洞。
                 Log.Write("extension display disable failed; watchdog left running");
             }
-            if (watchdog != null) { watchdog.Dispose(); watchdog = null; }
+            if (watchdog != null) { try { watchdog.Dispose(); } catch (Exception) { } watchdog = null; }
+            if (lease != null) { try { lease.Dispose(); } catch (Exception) { } }
             Log.Write("extension stopped");
         }
 

@@ -101,9 +101,11 @@ namespace NewLanVncViewer
             {
                 try
                 {
-                    WindowsIdentity id = WindowsIdentity.GetCurrent();
-                    WindowsPrincipal p = new WindowsPrincipal(id);
-                    return p.IsInRole(WindowsBuiltInRole.Administrator);
+                    using (WindowsIdentity id = WindowsIdentity.GetCurrent())
+                    {
+                        WindowsPrincipal p = new WindowsPrincipal(id);
+                        return p.IsInRole(WindowsBuiltInRole.Administrator);
+                    }
                 }
                 catch (Exception) { return false; }
             }
@@ -114,20 +116,24 @@ namespace NewLanVncViewer
             rebootRequired = false;
             error = "";
             if (!IsAdmin) { error = "需要管理员权限"; return false; }
+            System.Collections.Generic.List<System.IO.FileStream> driverLocks = null;
             try
             {
-                string dir = VddPackage.Ensure();
+                string infPath;
+                VddPackage.EnsureElevatedLocked(out infPath, out driverLocks);
                 VddSettings.WriteDefaultsIfMissing();
-                if (VddController.IsDevicePresent() || VddController.FindVddDevice() != null)
+                // DN-08: 仅依据精确的 Root\MttVDD 硬件 ID 判断驱动是否已存在，不再受第三方虚拟屏干扰
+                if (VddController.IsDevicePresent())
                     return true;
                 if (!CreateRootDevice(out error)) return false;
                 bool reboot;
                 if (!UpdateDriverForPlugAndPlayDevicesW(IntPtr.Zero, VddPackage.HardwareId,
-                    VddPackage.InfPath, 0, out reboot))
+                    infPath, 0, out reboot))
                 {
                     error = "安装驱动失败: " + new Win32Exception(Marshal.GetLastWin32Error()).Message;
                     bool ignoredReboot;
-                    Remove(out ignoredReboot, out _);
+                    string ignoredErr;
+                    Remove(out ignoredReboot, out ignoredErr);
                     return false;
                 }
                 rebootRequired = reboot;
@@ -147,6 +153,16 @@ namespace NewLanVncViewer
             {
                 error = e.Message;
                 return false;
+            }
+            finally
+            {
+                if (driverLocks != null)
+                {
+                    foreach (System.IO.FileStream fs in driverLocks)
+                    {
+                        try { fs.Dispose(); } catch (Exception) { }
+                    }
+                }
             }
         }
 

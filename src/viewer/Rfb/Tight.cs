@@ -62,6 +62,9 @@ namespace NewLanVncViewer
                 DecodeJpeg(src, fb, x, y, w, h);
                 return;
             }
+            // VR-08: 拒绝非法 Tight 子编码 0x0A..0x0F，避免误落入 Basic 分支污染持久化 zlib 流。
+            if (type > 0x09)
+                throw new IOException("不支持的 Tight 子编码：" + type);
 
             int streamId = (control & 0x30) >> 4;
             int filter = 0;

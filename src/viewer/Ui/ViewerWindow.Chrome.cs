@@ -52,7 +52,7 @@ namespace NewLanVncViewer
         TextBlock kbdText;
         UiKit.Menu moreMenu;
         Button segFit, segOne;
-        Button toolKbd, toolClip, toolSas, toolChat, toolMode, toolMore, toolDisconnect;
+        Button toolKbd, toolClip, toolSas, toolChat, toolAudio, toolMode, toolMore, toolDisconnect;
         Button toolFull;
         Button toolQuick1, toolQuick2;   // 工具栏快捷启动 1/2（替代原「画质」按钮的位置）
         ScrollViewer toolbarScroll;       // 窄窗横向滚动兜底
@@ -73,10 +73,19 @@ namespace NewLanVncViewer
         DispatcherTimer idleTimer;
         bool idleHooked;
         bool chromeIdle;
+        bool showCornerOverlays = true;
+        bool cornerOverlayInit;
+        TranslateTransform blDragTransform;
+        TranslateTransform kbdDragTransform;
 
         /// <summary>构造末尾调用：建 chrome（工具栏替换 topBar 的子元素，其余叠在画面上）。</summary>
         void BuildChrome()
         {
+            if (!cornerOverlayInit)
+            {
+                cornerOverlayInit = true;
+                showCornerOverlays = ViewerSettings.ReadFlag("show_corner_overlays", true);
+            }
             if (chrome == null)
             {
                 // 关键：Background 必须是 null 才是"鼠标穿透"。
@@ -229,8 +238,10 @@ namespace NewLanVncViewer
             if (chrome == null || infoPanel == null || pillLocal == null || pill == null) return false;
             Visibility oldInfo = infoPanel.Visibility;
             Visibility oldLocal = pillLocal.Visibility;
+            Visibility oldPill = pill.Visibility;
             try
             {
+                pill.Visibility = Visibility.Visible;
                 infoPanel.Visibility = Visibility.Visible;
                 FillInfoPanel();
                 pillLocalText.Text = "本机正在被查看（1）";
@@ -247,8 +258,39 @@ namespace NewLanVncViewer
             {
                 infoPanel.Visibility = oldInfo;
                 pillLocal.Visibility = oldLocal;
+                pill.Visibility = oldPill;
                 UpdateLayout();
             }
+        }
+
+        /// <summary>自检：工具栏展开时，左右空白处（与工具栏同一 Y 轴）不能被 topBar 或 toolbarScroll 拦截命中。</summary>
+        internal bool DebugTopBarSideHitTestPassesThrough()
+        {
+            if (view == null || topBar == null || toolbarHost == null) return false;
+            ShowTopBar();
+            UpdateLayout();
+            double vw = view.ActualWidth;
+            double tw = topBar.ActualWidth;
+            if (vw <= 0 || tw <= 0) return false;
+            if (vw >= 1200 && tw >= vw - 20) return false;
+            Point hostPos = toolbarHost.TransformToAncestor(view).Transform(new Point(0, 0));
+            double testY = hostPos.Y + Math.Min(16, toolbarHost.ActualHeight / 2);
+            double leftX = Math.Max(4, hostPos.X - 24);
+            double rightX = Math.Min(vw - 4, hostPos.X + toolbarHost.ActualWidth + 24);
+            if (leftX >= hostPos.X - 2 || rightX <= hostPos.X + toolbarHost.ActualWidth + 2) return true;
+            return !HitsTopBar(new Point(leftX, testY)) && !HitsTopBar(new Point(rightX, testY));
+        }
+
+        bool HitsTopBar(Point pt)
+        {
+            HitTestResult hit = VisualTreeHelper.HitTest(view, pt);
+            DependencyObject cur = hit == null ? null : hit.VisualHit;
+            while (cur != null)
+            {
+                if (cur == topBar || cur == toolbarScroll) return true;
+                cur = VisualTreeHelper.GetParent(cur);
+            }
+            return false;
         }
 
         Rect BoundsInChrome(FrameworkElement el)
@@ -331,6 +373,7 @@ namespace NewLanVncViewer
                 // 回环会话是明文，BuildToolbar 会禁用聊天/剪贴板/SAS；出图时恢复成正常会话的样子。
                 if (toolSas != null) toolSas.IsEnabled = true;
                 if (toolChat != null) toolChat.IsEnabled = true;
+                if (toolAudio != null) toolAudio.IsEnabled = true;
                 if (toolClip != null) toolClip.IsEnabled = true;
                 if (toolKbd != null) toolKbd.IsEnabled = true;
                 // 快捷按钮名字来自用户 viewer.ini（可能是历史乱码），出图用固定演示名。
@@ -352,6 +395,7 @@ namespace NewLanVncViewer
             AddDocRect(d, "clip", toolClip);
             AddDocRect(d, "sas", toolSas);
             AddDocRect(d, "chat", toolChat);
+            AddDocRect(d, "audio", toolAudio);
             AddDocRect(d, "quick1", toolQuick1);
             AddDocRect(d, "quick2", toolQuick2);
             AddDocRect(d, "mode", toolMode);
@@ -463,6 +507,7 @@ namespace NewLanVncViewer
             toolKbd = UiKit.Toggle("keyboard", "键盘", "键盘已捕获 · 点击释放（Ctrl+Alt+Shift+F12）", keyboardCaptured);
             toolKbd.Click += delegate
             {
+                if (subscreen) return;
                 if (keyboardCaptured) ReleaseKeyboard();
                 else { keyboardCaptured = true; image.Focus(); }
                 SyncInputToggles();
@@ -472,6 +517,7 @@ namespace NewLanVncViewer
             toolClip = UiKit.Toggle("clipboard", "剪贴板", "剪贴板同步（默认关闭）", clipboardSync);
             toolClip.Click += delegate
             {
+                if (subscreen || client.Plain) return;
                 chkClip.IsChecked = !(chkClip.IsChecked == true);
                 SyncInputToggles();
             };
@@ -488,10 +534,24 @@ namespace NewLanVncViewer
             toolChat = ToolButton("chat", "聊天", "聊天 / 传文件", delegate { OpenChat(); });
             groups.Children.Add(toolChat);
 
+            toolAudio = ToolButton("volume", "语音", "远程音频（听主机声音 / 传本机麦克风到主机会议 · 右键快速闭麦）",
+                delegate { OpenAudio(); });
+            toolAudio.MouseRightButtonUp += delegate
+            {
+                if (audioClient != null && audioClient.IsConnected && audioClient.UplinkEnabled)
+                {
+                    audioClient.SetMicMuted(!audioClient.MicMuted);
+                    notice = audioClient.MicMuted ? "远程麦克风已闭麦" : "远程麦克风已开麦";
+                    noticeUntil = DateTime.Now.AddSeconds(3);
+                    RefreshAudioButton();
+                }
+            };
+            groups.Children.Add(toolAudio);
+
             // 快捷启动 1/2：放在原「画质」按钮的位置（画质已移入「更多」）。
             // 左键执行、右键编辑；右侧小箭头打开「执行 / 设置…」。
-            toolQuick1 = ToolButton("open", QuickToolLabel(1),
-                "快捷启动 1：左键执行，右键或下拉箭头编辑", delegate { RunQuick(1); }, true);
+            toolQuick1 = ToolButton(QuickToolIcon(1), QuickToolLabel(1),
+                QuickToolTip(1), delegate { RunQuick(1); }, true);
             toolQuick1.MouseRightButtonUp += delegate { ShowQuickMenu(toolQuick1, 1); };
             toolQuick1.PreviewMouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
             {
@@ -503,8 +563,8 @@ namespace NewLanVncViewer
                 }
             };
             groups.Children.Add(toolQuick1);
-            toolQuick2 = ToolButton("open", QuickToolLabel(2),
-                "快捷启动 2：左键执行，右键或下拉箭头编辑", delegate { RunQuick(2); }, true);
+            toolQuick2 = ToolButton(QuickToolIcon(2), QuickToolLabel(2),
+                QuickToolTip(2), delegate { RunQuick(2); }, true);
             toolQuick2.MouseRightButtonUp += delegate { ShowQuickMenu(toolQuick2, 2); };
             toolQuick2.PreviewMouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
             {
@@ -563,10 +623,13 @@ namespace NewLanVncViewer
             host.Margin = new Thickness(0, 8, 0, 0);
             host.Child = groups;
 
-            // 窄窗兜底：横向滚动 + 收起文字。外层 ScrollViewer 背景必须 null，
-            // 否则会像 Transparent 一样吃掉远端画面顶部的鼠标。
+            // 窄窗兜底：横向滚动 + 收起文字。
+            // 关键：topBar 与 toolbarScroll 必须 HorizontalAlignment.Center 且 Focusable=false，
+            // 否则 ScrollViewer 默认横向铺满整个视口并处理鼠标按下，会吃掉工具栏左右两侧的远端点击（如关闭按钮）。
             toolbarScroll = new ScrollViewer();
             toolbarScroll.Background = null;
+            toolbarScroll.Focusable = false;
+            toolbarScroll.HorizontalAlignment = HorizontalAlignment.Center;
             toolbarScroll.HorizontalScrollBarVisibility = ScrollBarVisibility.Auto;
             toolbarScroll.VerticalScrollBarVisibility = ScrollBarVisibility.Disabled;
             toolbarScroll.HorizontalContentAlignment = HorizontalAlignment.Center;
@@ -576,6 +639,7 @@ namespace NewLanVncViewer
 
             topBar.Background = null;
             topBar.Height = double.NaN;
+            topBar.HorizontalAlignment = HorizontalAlignment.Center;
             topBar.VerticalAlignment = VerticalAlignment.Top;
             topBar.Child = toolbarScroll;
 
@@ -584,7 +648,11 @@ namespace NewLanVncViewer
                 toolbarCompactHooked = true;
                 view.SizeChanged += delegate
                 {
-                    if (!disposed) ApplyToolbarCompact(view.ActualWidth > 0 && view.ActualWidth < 1180);
+                    if (!disposed)
+                    {
+                        ApplyToolbarCompact(view.ActualWidth > 0 && view.ActualWidth < 1180);
+                        ClampOverlayTransforms();
+                    }
                 };
             }
             ApplyToolbarCompact(view.ActualWidth > 0 && view.ActualWidth < 1180);
@@ -598,10 +666,152 @@ namespace NewLanVncViewer
                 toolChat.IsEnabled = false;
                 toolChat.ToolTip = "标准 VNC 模式不支持聊天/文件传输";
                 MarkUnsupported(toolChat, false);
+                toolAudio.IsEnabled = false;
+                toolAudio.ToolTip = "标准 VNC 模式不支持远程音频/麦克风转发";
+                MarkUnsupported(toolAudio, false);
                 toolClip.IsEnabled = false;
                 toolClip.ToolTip = "标准 VNC 模式不支持剪贴板同步";
                 MarkUnsupported(toolClip, true);
             }
+            // UI-01: 主题切换重建工具栏时同步保留副屏只读的按钮禁用态。
+            if (subscreen) UpdateSubscreenUi();
+            else SyncInputToggles();
+            RefreshAudioButton();
+        }
+
+        void CloseAudioResources()
+        {
+            NewLanVnc.Audio.AudioControlDialog dlg = audioDialog;
+            audioDialog = null;
+            if (dlg != null) { try { dlg.ForceClose(); } catch (Exception) { } }
+            NewLanVnc.Audio.AudioClient ac = audioClient;
+            audioClient = null;
+            if (ac != null) { try { ac.Dispose(); } catch (Exception) { } }
+            audioConnecting = false;
+            RefreshAudioButton();
+        }
+
+        void OpenAudio()
+        {
+            if (disposed || client == null) return;
+            if (client.Plain)
+            {
+                notice = "标准明文 VNC 不支持远程音频转发，请使用 TLS 加密连接";
+                noticeUntil = DateTime.Now.AddSeconds(5);
+                return;
+            }
+            if (audioClient != null && audioClient.IsConnected)
+            {
+                ShowAudioDialog();
+                return;
+            }
+            if (audioConnecting)
+            {
+                notice = "正在连接远程音频通道…";
+                noticeUntil = DateTime.Now.AddSeconds(3);
+                return;
+            }
+
+            audioConnecting = true;
+            notice = "正在连接远程音频通道…";
+            noticeUntil = DateTime.Now.AddSeconds(6);
+            string h = client.Host;
+            int p = client.Port;
+            string pw = client.Password;
+            System.Threading.Thread t = new System.Threading.Thread(delegate()
+            {
+                try
+                {
+                    NewLanVnc.Audio.AudioClient cli = NewLanVnc.Audio.AudioClient.Connect(h, p, pw);
+                    Dispatcher.BeginInvoke((Action)delegate
+                    {
+                        audioConnecting = false;
+                        if (disposed) { cli.Dispose(); return; }
+                        CloseAudioResources();
+                        audioClient = cli;
+                        audioClient.StateChanged += delegate
+                        {
+                            try { Dispatcher.BeginInvoke((Action)delegate { RefreshAudioButton(); }); }
+                            catch (Exception) { }
+                        };
+                        audioClient.Closed += delegate(string reason)
+                        {
+                            try
+                            {
+                                Dispatcher.BeginInvoke((Action)delegate
+                                {
+                                    if (ReferenceEquals(audioClient, cli))
+                                    {
+                                        if (audioDialog != null) { audioDialog.ForceClose(); audioDialog = null; }
+                                        audioClient = null;
+                                        RefreshAudioButton();
+                                        if (!disposed)
+                                        {
+                                            notice = "远程音频已断开：" + (reason ?? "");
+                                            noticeUntil = DateTime.Now.AddSeconds(5);
+                                        }
+                                    }
+                                });
+                            }
+                            catch (Exception) { }
+                        };
+                        notice = "远程音频已就绪，可自由开启听音或麦克风";
+                        noticeUntil = DateTime.Now.AddSeconds(4);
+                        RefreshAudioButton();
+                        ShowAudioDialog();
+                    });
+                }
+                catch (Exception ex)
+                {
+                    Dispatcher.BeginInvoke((Action)delegate
+                    {
+                        audioConnecting = false;
+                        if (!disposed)
+                        {
+                            notice = "远程音频连接失败：" + ex.Message;
+                            noticeUntil = DateTime.Now.AddSeconds(7);
+                        }
+                    });
+                }
+            });
+            t.IsBackground = true;
+            t.Name = "AudioConnect";
+            t.Start();
+        }
+
+        void ShowAudioDialog()
+        {
+            if (audioClient == null || !audioClient.IsConnected) return;
+            if (audioDialog == null)
+                audioDialog = new NewLanVnc.Audio.AudioControlDialog(this, audioClient);
+            audioDialog.SyncFromClient();
+            audioDialog.Show();
+            audioDialog.Activate();
+        }
+
+        void RefreshAudioButton()
+        {
+            if (toolAudio == null || (client != null && client.Plain)) return;
+            bool down = audioClient != null && audioClient.IsConnected && audioClient.DownlinkEnabled;
+            bool up = audioClient != null && audioClient.IsConnected && audioClient.UplinkEnabled;
+            bool muted = up && audioClient.MicMuted;
+
+            string icon = up ? (muted ? "mic-off" : "mic") : "volume";
+            string label = up ? (muted ? "已闭麦" : "语音中") : (down ? "听音中" : "语音");
+            string brush = up ? (muted ? "amberInk" : "greenInk") : (down ? "accentInk" : "text2");
+
+            StackPanel sp = new StackPanel();
+            sp.Orientation = Orientation.Horizontal;
+            sp.VerticalAlignment = VerticalAlignment.Center;
+            FrameworkElement ic = Icons.Create(icon, 16, brush);
+            ic.Margin = new Thickness(0, 0, 6, 0);
+            sp.Children.Add(ic);
+            TextBlock tb = UiKit.Text(label, Theme.FsSub, brush);
+            tb.Margin = new Thickness(0, 0, 4, 0);
+            tb.Visibility = toolbarCompact ? Visibility.Collapsed : Visibility.Visible;
+            sp.Children.Add(tb);
+            toolAudio.Content = sp;
+            toolAudio.Tag = tb;
         }
 
         /// <summary>明文 VNC 不可用的按钮：尾部加锁图标并降透明度（文字被窄窗收起时仍可辨认）。</summary>
@@ -841,10 +1051,11 @@ namespace NewLanVncViewer
 
         void SyncInputToggles()
         {
-            if (toolKbd != null) UiKit.SetToggle(toolKbd, keyboardCaptured);
-            if (toolClip != null) UiKit.SetToggle(toolClip, chkClip != null && chkClip.IsChecked == true);
-            if (toolKbd != null) toolKbd.IsEnabled = !client.Plain || true;
-            if (toolClip != null) toolClip.IsEnabled = !client.Plain;
+            if (toolKbd != null) UiKit.SetToggle(toolKbd, !subscreen && keyboardCaptured);
+            if (toolClip != null) UiKit.SetToggle(toolClip, !subscreen && chkClip != null && chkClip.IsChecked == true);
+            if (toolKbd != null) toolKbd.IsEnabled = !subscreen;
+            if (toolClip != null) toolClip.IsEnabled = !subscreen && !client.Plain;
+            if (toolSas != null) toolSas.IsEnabled = !subscreen && !client.Plain;
         }
 
         void SyncZoomBox(TextBox box)
@@ -1064,11 +1275,14 @@ namespace NewLanVncViewer
         // ------------------------------------------------------------------
         void BuildPill()
         {
+            if (blDragTransform == null) blDragTransform = new TranslateTransform();
             blStack = new StackPanel();
             blStack.Orientation = Orientation.Vertical;
             blStack.HorizontalAlignment = HorizontalAlignment.Left;
             blStack.VerticalAlignment = VerticalAlignment.Bottom;
-            blStack.Margin = new Thickness(12, 0, 0, 12);
+            // 默认抬高到任务栏上方（54px），避免挡住远端左下角“开始”按钮；并支持自由拖动。
+            blStack.Margin = new Thickness(12, 0, 0, 54);
+            blStack.RenderTransform = blDragTransform;
             chrome.Children.Add(blStack);
 
             StackPanel cells = new StackPanel();
@@ -1092,15 +1306,16 @@ namespace NewLanVncViewer
             pill.Padding = new Thickness(11, 4, 11, 4);
             pill.Margin = new Thickness(0);
             pill.Cursor = Cursors.Hand;
-            pill.ToolTip = "点击查看连接信息";
+            pill.ToolTip = "点击查看连接信息 · 按住可拖动 · 可在顶部「更多」隐藏";
             StackPanel row = new StackPanel();
             row.Orientation = Orientation.Horizontal;
             row.Children.Add(cells);
             row.Children.Add(Icons.Create("chevron-down", 12, "ovDim"));
             pill.Child = row;
-            pill.MouseLeftButtonUp += delegate { ToggleInfoPanel(); };
+            AttachOverlayDrag(pill, blStack, blDragTransform, delegate { ToggleInfoPanel(); });
             pill.MouseEnter += delegate { pill.Background = Theme.Brush("ovBg"); };
             pill.MouseLeave += delegate { if (chromeIdle) pill.Background = Theme.Brush("ovBgIdle"); };
+            pill.Visibility = showCornerOverlays ? Visibility.Visible : Visibility.Collapsed;
 
             // "本机正在被查看"：合二为一后完全可能出现"你在帮别人，同时有人在帮你"。
             pillLocalText = UiKit.Text("", Theme.FsHint, "ovAmber", true);
@@ -1283,6 +1498,7 @@ namespace NewLanVncViewer
         // ------------------------------------------------------------------
         void BuildKbdChip()
         {
+            if (kbdDragTransform == null) kbdDragTransform = new TranslateTransform();
             kbdText = UiKit.Text("", Theme.FsHint, "ovText");
             kbdChip = new Border();
             kbdChip.Background = Theme.Brush("ovBg");
@@ -1292,9 +1508,11 @@ namespace NewLanVncViewer
             kbdChip.Padding = new Thickness(11, 4, 11, 4);
             kbdChip.HorizontalAlignment = HorizontalAlignment.Right;
             kbdChip.VerticalAlignment = VerticalAlignment.Bottom;
-            kbdChip.Margin = new Thickness(0, 0, 12, 12);
+            // 默认抬高到任务栏上方（54px），避免挡住远端右下角系统托盘与时间；并支持自由拖动。
+            kbdChip.Margin = new Thickness(0, 0, 12, 54);
+            kbdChip.RenderTransform = kbdDragTransform;
             kbdChip.Cursor = Cursors.Hand;
-            kbdChip.ToolTip = "点击释放键盘捕获；点击画面重新捕获";
+            kbdChip.ToolTip = "点击释放/恢复键盘捕获 · 按住可拖动 · 可在顶部「更多」隐藏";
 
             StackPanel row = new StackPanel();
             row.Orientation = Orientation.Horizontal;
@@ -1315,13 +1533,199 @@ namespace NewLanVncViewer
             kb.Child = kt;
             row.Children.Add(kb);
             kbdChip.Child = row;
-            kbdChip.MouseLeftButtonUp += delegate
+            AttachOverlayDrag(kbdChip, kbdChip, kbdDragTransform, delegate
             {
                 if (keyboardCaptured) ReleaseKeyboard();
                 else { keyboardCaptured = true; image.Focus(); }
                 SyncInputToggles();
-            };
+            });
+            kbdChip.MouseEnter += delegate { kbdChip.Background = Theme.Brush("ovBg"); };
+            kbdChip.MouseLeave += delegate { if (chromeIdle) kbdChip.Background = Theme.Brush("ovBgIdle"); };
+            kbdChip.Visibility = (showCornerOverlays && !subscreen) ? Visibility.Visible : Visibility.Collapsed;
             chrome.Children.Add(kbdChip);
+        }
+
+        /// <summary>
+        /// 给底部悬浮胶囊加“按住自由拖动 + 单击执行原功能”能力：
+        /// 移动超过 4px 视作拖动并夹紧在画面视口内，绝不把点击透传给远端画面。
+        /// </summary>
+        void AttachOverlayDrag(Border handle, FrameworkElement target, TranslateTransform tr, Action onClick)
+        {
+            OverlayDragState st = new OverlayDragState(target, tr, onClick);
+            handle.Tag = st;
+
+            handle.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
+            {
+                if (chrome == null) return;
+                st.Begin(e.GetPosition(chrome));
+                handle.CaptureMouse();
+                e.Handled = true;
+            };
+            handle.MouseMove += delegate(object s, MouseEventArgs e)
+            {
+                if (!handle.IsMouseCaptured || chrome == null) return;
+                st.Move(e.GetPosition(chrome), ClampOverlayTransform);
+                e.Handled = true;
+            };
+            handle.MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e)
+            {
+                if (!handle.IsMouseCaptured) return;
+                // 必须在 ReleaseMouseCapture() 之前读取并清零 moved：
+                // WPF 释放捕获会同步触发 LostMouseCapture，若先释放会把 moved 清掉导致拖完误单击。
+                bool wasDrag = st.ConsumeMoved();
+                handle.ReleaseMouseCapture();
+                e.Handled = true;
+                if (!wasDrag && st.OnClick != null) st.OnClick();
+            };
+            handle.LostMouseCapture += delegate { st.Cancel(); };
+        }
+
+        sealed class OverlayDragState
+        {
+            public readonly FrameworkElement Target;
+            public readonly TranslateTransform Transform;
+            public readonly Action OnClick;
+            Point startMouse;
+            double startX, startY;
+            bool moved;
+
+            public OverlayDragState(FrameworkElement target, TranslateTransform tr, Action onClick)
+            {
+                Target = target;
+                Transform = tr;
+                OnClick = onClick;
+            }
+
+            public void Begin(Point pt)
+            {
+                startMouse = pt;
+                startX = Transform.X;
+                startY = Transform.Y;
+                moved = false;
+            }
+
+            public void Move(Point cur, Action<FrameworkElement, TranslateTransform> clamp)
+            {
+                double dx = cur.X - startMouse.X;
+                double dy = cur.Y - startMouse.Y;
+                if (!moved && (Math.Abs(dx) > 4 || Math.Abs(dy) > 4)) moved = true;
+                if (moved)
+                {
+                    Transform.X = startX + dx;
+                    Transform.Y = startY + dy;
+                    if (clamp != null) clamp(Target, Transform);
+                }
+            }
+
+            public bool ConsumeMoved()
+            {
+                bool r = moved;
+                moved = false;
+                return r;
+            }
+
+            public void Cancel()
+            {
+                moved = false;
+            }
+        }
+
+        /// <summary>自检：拖动左下/右下胶囊并在释放前模拟同步 LostMouseCapture，松手不得误触发单击。</summary>
+        internal string DebugTestOverlayDragDoesNotClick()
+        {
+            if (pill == null || kbdChip == null || infoPanel == null) return "missing overlay controls";
+            Visibility oldInfo = infoPanel.Visibility;
+            bool oldKbd = keyboardCaptured;
+            double oldBlX = blDragTransform == null ? 0 : blDragTransform.X;
+            double oldBlY = blDragTransform == null ? 0 : blDragTransform.Y;
+            double oldKbdX = kbdDragTransform == null ? 0 : kbdDragTransform.X;
+            double oldKbdY = kbdDragTransform == null ? 0 : kbdDragTransform.Y;
+            try
+            {
+                infoPanel.Visibility = Visibility.Collapsed;
+                OverlayDragState stPill = pill.Tag as OverlayDragState;
+                OverlayDragState stKbd = kbdChip.Tag as OverlayDragState;
+                if (stPill == null || stKbd == null) return "missing drag state";
+
+                // 模拟左下胶囊拖动 30px 后释放（含同步 LostMouseCapture）：不应展开 infoPanel
+                stPill.Begin(new Point(20, 600));
+                stPill.Move(new Point(50, 560), ClampOverlayTransform);
+                bool wasDrag1 = stPill.ConsumeMoved();
+                stPill.Cancel(); // 模拟 ReleaseMouseCapture 同步触发 LostMouseCapture
+                if (!wasDrag1) return "pill drag not detected";
+                if (!wasDrag1 && stPill.OnClick != null) stPill.OnClick();
+                if (infoPanel.Visibility == Visibility.Visible) return "pill drag toggled infoPanel";
+
+                // 模拟右下胶囊拖动 30px 后释放（含同步 LostMouseCapture）：不应切换 keyboardCaptured
+                stKbd.Begin(new Point(1100, 600));
+                stKbd.Move(new Point(1060, 560), ClampOverlayTransform);
+                bool wasDrag2 = stKbd.ConsumeMoved();
+                stKbd.Cancel();
+                if (!wasDrag2) return "kbdChip drag not detected";
+                if (!wasDrag2 && stKbd.OnClick != null) stKbd.OnClick();
+                if (keyboardCaptured != oldKbd) return "kbdChip drag toggled keyboardCaptured";
+
+                // 模拟纯单击（移动 1px）：应正常触发单击展开 infoPanel
+                stPill.Begin(new Point(20, 600));
+                stPill.Move(new Point(21, 600), ClampOverlayTransform);
+                bool wasDrag3 = stPill.ConsumeMoved();
+                stPill.Cancel();
+                if (wasDrag3) return "pill click misdetected as drag";
+                if (!wasDrag3 && stPill.OnClick != null) stPill.OnClick();
+                if (infoPanel.Visibility != Visibility.Visible) return "pill click did not toggle infoPanel";
+
+                return "OK";
+            }
+            finally
+            {
+                infoPanel.Visibility = oldInfo;
+                keyboardCaptured = oldKbd;
+                if (blDragTransform != null) { blDragTransform.X = oldBlX; blDragTransform.Y = oldBlY; }
+                if (kbdDragTransform != null) { kbdDragTransform.X = oldKbdX; kbdDragTransform.Y = oldKbdY; }
+            }
+        }
+
+        void ClampOverlayTransforms()
+        {
+            if (blStack != null && blDragTransform != null) ClampOverlayTransform(blStack, blDragTransform);
+            if (kbdChip != null && kbdDragTransform != null) ClampOverlayTransform(kbdChip, kbdDragTransform);
+        }
+
+        void ClampOverlayTransform(FrameworkElement target, TranslateTransform tr)
+        {
+            if (chrome == null || target == null || tr == null) return;
+            double cw = chrome.ActualWidth;
+            double ch = chrome.ActualHeight;
+            double tw = target.ActualWidth;
+            double th = target.ActualHeight;
+            if (cw <= 0 || ch <= 0 || tw <= 0 || th <= 0) return;
+
+            // 计算 target 去掉 TranslateTransform 后的基准位置，再把目标框夹紧在 [8, cw-8] × [8, ch-8]。
+            double baseX = target.HorizontalAlignment == HorizontalAlignment.Right
+                ? (cw - target.Margin.Right - tw)
+                : target.Margin.Left;
+            double baseY = target.VerticalAlignment == VerticalAlignment.Bottom
+                ? (ch - target.Margin.Bottom - th)
+                : target.Margin.Top;
+            double minX = 8 - baseX;
+            double maxX = Math.Max(minX, cw - 8 - tw - baseX);
+            double minY = 8 - baseY;
+            double maxY = Math.Max(minY, ch - 8 - th - baseY);
+            if (tr.X < minX) tr.X = minX;
+            if (tr.X > maxX) tr.X = maxX;
+            if (tr.Y < minY) tr.Y = minY;
+            if (tr.Y > maxY) tr.Y = maxY;
+        }
+
+        void SetCornerOverlaysVisible(bool visible)
+        {
+            showCornerOverlays = visible;
+            try { ViewerSettings.WriteValue("show_corner_overlays", visible ? "1" : "0"); } catch (Exception) { }
+            if (pill != null) pill.Visibility = (!docShotMode && visible) ? Visibility.Visible : Visibility.Collapsed;
+            if (kbdChip != null) kbdChip.Visibility = (!docShotMode && visible && !subscreen) ? Visibility.Visible : Visibility.Collapsed;
+            if (visible) ClampOverlayTransforms();
+            notice = visible ? "已显示底部状态角标（可按住拖动）" : "已隐藏底部状态角标（可在顶部「更多」重新显示）";
+            noticeUntil = DateTime.Now.AddSeconds(3);
         }
 
         // ------------------------------------------------------------------
@@ -1339,11 +1743,54 @@ namespace NewLanVncViewer
             return name;
         }
 
-        /// <summary>设置变化后刷新工具栏两个快捷按钮的文字与提示。</summary>
+        static string QuickToolIcon(int n)
+        {
+            string cfg = ViewerSettings.ReadValue("quick" + n);
+            if (!string.IsNullOrEmpty(cfg))
+            {
+                string[] p = cfg.Split('|');
+                byte k;
+                if (p.Length >= 1 && byte.TryParse(p[0], out k) && k != 0)
+                    return "folder";
+            }
+            return "open";
+        }
+
+        static string QuickToolTip(int n)
+        {
+            string cfg = ViewerSettings.ReadValue("quick" + n);
+            if (!string.IsNullOrEmpty(cfg))
+            {
+                string[] p = cfg.Split('|');
+                if (p.Length >= 3 && !string.IsNullOrEmpty(p[2]))
+                {
+                    byte k;
+                    string kindLabel = (byte.TryParse(p[0], out k) && k != 0) ? "资源管理器" : "浏览器";
+                    return kindLabel + "：" + p[2] + "（右键或下拉箭头编辑）";
+                }
+            }
+            return "快捷启动 " + n + "：左键执行，右键或下拉箭头编辑";
+        }
+
+        /// <summary>设置变化后刷新工具栏两个快捷按钮的文字、图标与提示。</summary>
         void RefreshQuickToolButtons()
         {
-            SetToolButtonText(toolQuick1, QuickToolLabel(1));
-            SetToolButtonText(toolQuick2, QuickToolLabel(2));
+            UpdateQuickToolButton(toolQuick1, 1);
+            UpdateQuickToolButton(toolQuick2, 2);
+        }
+
+        void UpdateQuickToolButton(Button b, int n)
+        {
+            if (b == null) return;
+            SetToolButtonText(b, QuickToolLabel(n));
+            b.ToolTip = QuickToolTip(n);
+            StackPanel sp = b.Content as StackPanel;
+            if (sp != null && sp.Children.Count > 0)
+            {
+                FrameworkElement ic = Icons.Create(QuickToolIcon(n), 14, "text");
+                sp.Children.RemoveAt(0);
+                sp.Children.Insert(0, ic);
+            }
         }
 
         static void SetToolButtonText(Button b, string text)
@@ -1393,7 +1840,34 @@ namespace NewLanVncViewer
                 delegate { extendCheck.IsChecked = !(extendCheck.IsChecked == true); },
                 false, client.Plain && !docShotMode, "需对方授权",
                 extendCheck.IsChecked == true);
+            moreMenu.AddItem("window", "多屏协同",
+                delegate { SwitchToCollabMode(); },
+                false, client.Plain && !docShotMode, "双机桌面 · 窗口互拖",
+                false);
             moreMenu.Show(toolMode);
+        }
+
+        void SwitchToCollabMode()
+        {
+            if (client == null || client.Plain) return;
+            if (extendCheck.IsChecked == true)
+            {
+                extensionUiUpdating = true;
+                extendCheck.IsChecked = false;
+                extensionUiUpdating = false;
+                StopExtension();
+            }
+            if (OpenCollabHandler != null)
+            {
+                OpenCollabHandler(client.Host, client.Port, client.Password, this);
+                notice = "正在切换至多屏协同模式…";
+                noticeUntil = DateTime.Now.AddSeconds(4);
+            }
+            else
+            {
+                notice = "请在主工作台选择「多屏协同」模式连接";
+                noticeUntil = DateTime.Now.AddSeconds(4);
+            }
         }
 
         void SwitchToNormalMode()
@@ -1446,6 +1920,14 @@ namespace NewLanVncViewer
             qhint.Children.Add(UiKit.Text("切换立即生效，无需重连", Theme.FsHint, "textDim"));
             moreMenu.AddContent(qhint);
             moreMenu.AddSeparator();
+            moreMenu.AddItem("volume", "远程音频 / 会议麦克风…", delegate
+            {
+                OpenAudio();
+            }, false, client.Plain, client.Plain ? "需 TLS" : "听声音 / 麦转发");
+            moreMenu.AddItem("eye", showCornerOverlays ? "隐藏底部状态角标" : "显示底部状态角标", delegate
+            {
+                SetCornerOverlaysVisible(!showCornerOverlays);
+            }, false, false, showCornerOverlays ? "左下/右下胶囊" : "已隐藏", !showCornerOverlays);
             moreMenu.AddItem("stats", "连接信息与统计", delegate
             {
                 if (infoPanel.Visibility != Visibility.Visible) ToggleInfoPanel();
@@ -1545,8 +2027,11 @@ namespace NewLanVncViewer
                 }
             }
 
-            // 副屏只读时隐藏键盘胶囊
-            if (kbdChip != null) kbdChip.Visibility = subscreen ? Visibility.Collapsed : Visibility.Visible;
+            // 副屏只读或用户隐藏角标时同步可见性
+            if (pill != null)
+                pill.Visibility = (!docShotMode && showCornerOverlays) ? Visibility.Visible : Visibility.Collapsed;
+            if (kbdChip != null)
+                kbdChip.Visibility = (!docShotMode && showCornerOverlays && !subscreen) ? Visibility.Visible : Visibility.Collapsed;
 
             RefreshModeBanners();
             // 旧的居中扩展屏卡片与左上角标已被横幅替代：始终保持隐藏。
@@ -1566,6 +2051,9 @@ namespace NewLanVncViewer
             localWatch.Start();
             PollLocalViewers();
         }
+
+        /// <summary>从远程控制窗「模式 → 多屏协同」切入多屏协同的回调（由工作台注入）。</summary>
+        internal static Action<string, int, string, Window> OpenCollabHandler;
 
         /// <summary>
         /// "本机正在被多少人查看"的数据来源。合二为一的入口在启动时注入；

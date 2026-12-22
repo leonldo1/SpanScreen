@@ -57,6 +57,74 @@ namespace NewLanVncViewer
             return dir;
         }
 
+        static void AssertNoReparsePoint(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return;
+            if (Directory.Exists(path) || File.Exists(path))
+            {
+                FileAttributes attr = File.GetAttributes(path);
+                if ((attr & FileAttributes.ReparsePoint) != 0)
+                    throw new UnauthorizedAccessException("安全拦截：驱动目录或父目录为符号链接/目录联接：" + path);
+            }
+        }
+
+        /// <summary>
+        /// P2-37: 管理员提权安装专用——逐级校验并接管 NewLanVNC -> vdd -> Version 整条父链（拒绝一切目录联接），
+        /// 清除子文件显式 ACE 后以 FileShare.Read 锁定核心驱动文件直到 SetupAPI 安装结束，彻底消除联接改向与 TOCTOU。
+        /// </summary>
+        public static string EnsureElevatedLocked(out string infPath, out List<FileStream> readLocks)
+        {
+            readLocks = new List<FileStream>();
+            string progData = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData);
+            string appDir = Path.Combine(progData, "NewLanVNC");
+            string vddRoot = Path.Combine(appDir, "vdd");
+            string dir = Path.Combine(vddRoot, Version);
+
+            // 逐级防目录联接 + 逐级接管属主与仅 SYSTEM/Administrators ACL，杜绝低权用户重命名父联接改向！
+            AssertNoReparsePoint(appDir);
+            Directory.CreateDirectory(appDir);
+            NewLanVnc.ServiceInstaller.ProtectDirectoryTree(appDir, true, false);
+
+            AssertNoReparsePoint(vddRoot);
+            Directory.CreateDirectory(vddRoot);
+            NewLanVnc.ServiceInstaller.ProtectDirectoryTree(vddRoot, true, false);
+
+            AssertNoReparsePoint(dir);
+            Directory.CreateDirectory(dir);
+            NewLanVnc.ServiceInstaller.ProtectDirectoryTree(dir, true, true);
+
+            if (!Verify(dir))
+            {
+                foreach (string name in Files)
+                    Extract(ResourcePrefix + name, Path.Combine(dir, name));
+                NewLanVnc.ServiceInstaller.ProtectDirectoryTree(dir, true, true);
+            }
+            try
+            {
+                foreach (KeyValuePair<string, string> kv in Hashes)
+                {
+                    string fp = Path.Combine(dir, kv.Key);
+                    AssertNoReparsePoint(fp);
+                    FileStream lockStream = new FileStream(fp, FileMode.Open, FileAccess.Read, FileShare.Read);
+                    readLocks.Add(lockStream);
+                    using (SHA256 sha = SHA256.Create())
+                    {
+                        string hex = BitConverter.ToString(sha.ComputeHash(lockStream)).Replace("-", "").ToLowerInvariant();
+                        if (!string.Equals(hex, kv.Value, StringComparison.OrdinalIgnoreCase))
+                            throw new IOException("虚拟显示驱动文件哈希校验失败: " + kv.Key);
+                    }
+                }
+            }
+            catch (Exception)
+            {
+                foreach (FileStream fs in readLocks) { try { fs.Dispose(); } catch (Exception) { } }
+                readLocks.Clear();
+                throw;
+            }
+            infPath = Path.Combine(dir, "MttVDD.inf");
+            return dir;
+        }
+
         public static bool Verify(string dir)
         {
             if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) return false;

@@ -247,7 +247,7 @@ namespace NewLanVnc
                     if (t == lastText) return;
                     lastText = t;
                     lastRich = "";
-                    lastImageHash = "";
+                    lock (lk) lastImageHash = "";
                     BroadcastText(t);
                     return;
                 }
@@ -304,9 +304,13 @@ namespace NewLanVnc
             {
                 if (png == null || png.Length == 0 || png.Length > MaxImageBytes) return;
                 string hash = Hash(png);
-                if (hash == lastImageHash) return;
-                lastImageHash = hash;
+                lock (lk)
+                {
+                    if (hash == lastImageHash) return;
+                    lastImageHash = hash;
+                }
                 lastText = "";
+                lastRich = "";
                 BroadcastImage(png);
             }
             catch (Exception) { }
@@ -334,7 +338,8 @@ namespace NewLanVnc
                 long size = 0;
                 for (int k = 0; k < 8; k++) size = (size << 8) | data[p + k];
                 p += 8;
-                if (size < 0 || p + size > data.Length) break;
+                // VN-05: 用减法比较避免 p + size 64位有符号整数溢出。
+                if (size < 0 || size > data.Length - p) break;
                 byte[] content = new byte[size];
                 if (size > 0) Buffer.BlockCopy(data, p, content, 0, (int)size);
                 p += (int)size;
@@ -345,6 +350,67 @@ namespace NewLanVnc
             UiDispatcher.Post(delegate { ApplyRemoteFiles(names, contents); });
         }
 
+        static bool IsWindowsReservedDeviceName(string seg)
+        {
+            if (string.IsNullOrEmpty(seg)) return false;
+            string stem = seg;
+            int dot = stem.IndexOf('.');
+            if (dot >= 0) stem = stem.Substring(0, dot);
+            stem = stem.Trim().ToUpperInvariant();
+            switch (stem)
+            {
+                case "CON": case "PRN": case "AUX": case "NUL":
+                case "COM1": case "COM2": case "COM3": case "COM4": case "COM5":
+                case "COM6": case "COM7": case "COM8": case "COM9":
+                case "LPT1": case "LPT2": case "LPT3": case "LPT4": case "LPT5":
+                case "LPT6": case "LPT7": case "LPT8": case "LPT9":
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
+        static string StripBidiControls(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            StringBuilder sb = null;
+            for (int i = 0; i < s.Length; i++)
+            {
+                char c = s[i];
+                bool bidi = (c >= '\u202A' && c <= '\u202E') || (c >= '\u2066' && c <= '\u2069')
+                    || c == '\u200E' || c == '\u200F' || c == '\u061C' || c < 0x20;
+                if (bidi)
+                {
+                    if (sb == null) { sb = new StringBuilder(s.Length); sb.Append(s, 0, i); }
+                }
+                else if (sb != null) sb.Append(c);
+            }
+            return sb == null ? s : sb.ToString();
+        }
+
+        static bool HasReparsePointUnder(string rootFull, string fullPath)
+        {
+            try
+            {
+                string cur = Path.GetDirectoryName(fullPath);
+                string rootNorm = rootFull.TrimEnd('\\');
+                while (!string.IsNullOrEmpty(cur) && cur.Length >= rootNorm.Length)
+                {
+                    if (Directory.Exists(cur))
+                    {
+                        FileAttributes attr = File.GetAttributes(cur);
+                        if ((attr & FileAttributes.ReparsePoint) != 0) return true;
+                    }
+                    if (string.Equals(cur.TrimEnd('\\'), rootNorm, StringComparison.OrdinalIgnoreCase)) break;
+                    cur = Path.GetDirectoryName(cur);
+                }
+                return false;
+            }
+            catch (Exception) { return true; }
+        }
+
+        int clipConfirmActive;
+
         void ApplyRemoteFiles(List<string> names, List<byte[]> contents)
         {
             try
@@ -353,45 +419,118 @@ namespace NewLanVnc
                 string root = Path.Combine(Path.GetTempPath(), "NewLanVncClip",
                     DateTime.Now.ToString("yyyyMMdd_HHmmss_fff"));
                 Directory.CreateDirectory(root);
+                string rootFull = Path.GetFullPath(root);
+                string rootPrefix = rootFull.TrimEnd('\\') + "\\";
                 System.Collections.Specialized.StringCollection list =
                     new System.Collections.Specialized.StringCollection();
                 HashSet<string> usedFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+                // P0-01 / P2-19: 预清洗并做高危可执行文件拦截确认（普通文档/图片保持静默不打扰）
+                List<string> highRiskNames = new List<string>();
+                long highRiskBytes = 0;
+                List<string[]> parsedParts = new List<string[]>(names.Count);
+                List<bool> parsedIsDir = new List<bool>(names.Count);
                 for (int i = 0; i < names.Count; i++)
                 {
-                    string rel = (names[i] ?? "").Replace('\\', '/').TrimStart('/');
+                    string rel = StripBidiControls(names[i] ?? "").Replace('\\', '/').TrimStart('/');
                     bool isDir = rel.EndsWith("/");
                     string[] parts = rel.TrimEnd('/').Split('/');
                     List<string> safeParts = new List<string>();
                     foreach (string part in parts)
                     {
-                        string s = part ?? "";
+                        string s = StripBidiControls(part ?? "");
                         foreach (char c in Path.GetInvalidFileNameChars()) s = s.Replace(c, '_');
-                        if (s.Length == 0 || s == "." || s == "..") continue;   // 防路径穿越
+                        // P0-01: Windows 文件 API 会自动剥离段尾空格与点号，必须先 TrimEnd 再拦截 "."/".."
+                        s = s.Trim().TrimEnd('.', ' ');
+                        if (s.Length == 0 || s == "." || s == "..") continue;
+                        if (IsWindowsReservedDeviceName(s)) s = "_" + s;
                         safeParts.Add(s);
                     }
-                    if (safeParts.Count == 0) continue;
-                    string full = root;
-                    for (int k = 0; k < safeParts.Count; k++) full = Path.Combine(full, safeParts[k]);
+                    parsedParts.Add(safeParts.ToArray());
+                    parsedIsDir.Add(isDir);
+                    if (!isDir && safeParts.Count > 0)
+                    {
+                        string leaf = safeParts[safeParts.Count - 1];
+                        long fileLen = (contents[i] != null ? contents[i].Length : 0);
+                        // P2-19: 传入真实字节长度，使 >10MB 大文件与高危扩展名均触发确认
+                        if (ChatFiles.NeedsConfirm(leaf, fileLen))
+                        {
+                            highRiskNames.Add(leaf);
+                            highRiskBytes += fileLen;
+                        }
+                    }
+                }
+
+                if (highRiskNames.Count > 0)
+                {
+                    // N01-3: 单飞防重入，正在显示高危确认框期间直接拒绝并发高危帧，绝不嵌套叠窗困死 UI！
+                    if (Interlocked.CompareExchange(ref clipConfirmActive, 1, 0) != 0)
+                    {
+                        Log.Audit("clipboard_highrisk_busy_dropped", "count", highRiskNames.Count, "first", highRiskNames[0]);
+                        return;
+                    }
+                    bool allowHighRisk = false;
+                    try
+                    {
+                        string summary = highRiskNames.Count == 1
+                            ? highRiskNames[0]
+                            : (highRiskNames[0] + " 等 " + highRiskNames.Count + " 个可执行/大文件");
+                        using (ReceiveConfirmDialog dlg = new ReceiveConfirmDialog(
+                            summary, ChatFiles.FormatSize(highRiskBytes), "本机剪贴板临时目录（高危或大文件）"))
+                        {
+                            allowHighRisk = (dlg.ShowDialog() == System.Windows.Forms.DialogResult.Yes);
+                        }
+                    }
+                    catch (Exception) { allowHighRisk = false; }
+                    finally { Interlocked.Exchange(ref clipConfirmActive, 0); }
+                    if (!allowHighRisk)
+                    {
+                        Log.Audit("clipboard_highrisk_rejected", "count", highRiskNames.Count, "first", highRiskNames[0]);
+                        return;
+                    }
+                }
+
+                for (int i = 0; i < names.Count; i++)
+                {
+                    string[] safeParts = parsedParts[i];
+                    bool isDir = parsedIsDir[i];
+                    if (safeParts.Length == 0) continue;
+                    string full = rootFull;
+                    for (int k = 0; k < safeParts.Length; k++) full = Path.Combine(full, safeParts[k]);
+                    string fullNorm;
+                    try { fullNorm = Path.GetFullPath(full); }
+                    catch (Exception) { continue; }
+                    // P0-01: 强制规范化后前缀校验，彻底杜绝任何路径穿越写盘
+                    if (!fullNorm.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase))
+                    {
+                        Log.Audit("clipboard_path_traversal_blocked", "raw", names[i] ?? "");
+                        continue;
+                    }
+                    if (HasReparsePointUnder(rootFull, fullNorm)) continue;
+
                     if (isDir)
                     {
-                        Directory.CreateDirectory(full);
-                        if (safeParts.Count == 1) list.Add(full);
+                        Directory.CreateDirectory(fullNorm);
+                        if (safeParts.Length == 1) list.Add(fullNorm);
                     }
                     else
                     {
-                        Directory.CreateDirectory(Path.GetDirectoryName(full));
+                        string parentDir = Path.GetDirectoryName(fullNorm);
+                        Directory.CreateDirectory(parentDir);
+                        if (HasReparsePointUnder(rootFull, fullNorm)) continue;
                         // 同批同名（旧版发送端）也不能互相覆盖：后到的自动改名（F1）。
-                        string target = full;
+                        string target = fullNorm;
                         int n = 1;
                         while (File.Exists(target) || usedFiles.Contains(target))
                         {
-                            target = Path.Combine(Path.GetDirectoryName(full),
-                                Path.GetFileNameWithoutExtension(full) + " (" + (n++) + ")" +
-                                Path.GetExtension(full));
+                            target = Path.Combine(parentDir,
+                                Path.GetFileNameWithoutExtension(fullNorm) + " (" + (n++) + ")" +
+                                Path.GetExtension(fullNorm));
                         }
                         File.WriteAllBytes(target, contents[i]);
+                        ChatFiles.ApplyMarkOfTheWeb(target);
                         usedFiles.Add(target);
-                        if (safeParts.Count == 1) list.Add(target);
+                        if (safeParts.Length == 1) list.Add(target);
                     }
                 }
                 if (list.Count == 0) return;
@@ -402,7 +541,7 @@ namespace NewLanVnc
                 MarkAssistWrite(lastSeq);
                 lastText = "";
                 lastRich = "";
-                lastImageHash = "";
+                lock (lk) lastImageHash = "";
                 Log.Info("clipboard files applied: " + list.Count);
             }
             catch (Exception e) { Log.Info("clipboard files apply: " + e.Message); }
@@ -446,7 +585,7 @@ namespace NewLanVnc
                 Clipboard.SetText(text);
                 lastText = text;
                 lastRich = "";
-                lastImageHash = "";
+                lock (lk) lastImageHash = "";
                 lastSeq = NativeClipboard.GetClipboardSequenceNumber();
                 MarkAssistWrite(lastSeq);
                 BroadcastText(text);
@@ -477,7 +616,7 @@ namespace NewLanVnc
                 Clipboard.SetDataObject(dobj, true);
                 lastText = plain ?? "";
                 lastRich = Hash(Encoding.UTF8.GetBytes(rich));
-                lastImageHash = "";
+                lock (lk) lastImageHash = "";
                 lastSeq = NativeClipboard.GetClipboardSequenceNumber();
                 MarkAssistWrite(lastSeq);
                 // 与文本/图片一致：同步给其它已连接的旁观端（来源端会靠 hash 去重跳过）。
@@ -496,7 +635,7 @@ namespace NewLanVnc
                 {
                     Clipboard.SetImage(img);
                 }
-                lastImageHash = Hash(png);
+                lock (lk) lastImageHash = Hash(png);
                 lastText = "";
                 lastRich = "";
                 lastSeq = NativeClipboard.GetClipboardSequenceNumber();
@@ -542,64 +681,101 @@ namespace NewLanVnc
 
                 lastSeq = seq;
                 lastText = "";
+                lastRich = "";
                 ThreadPool.QueueUserWorkItem(delegate
                 {
                     try
                     {
-                        // rels 里的目录项以 '/' 结尾（内容为空），控制端据此建目录
+                        // AG-16: 顶层目录与文件同样检查 ReparsePoint；限制条目数 <= MaxClipEntries（防 ushort 截断）；
+                        // 读盘按实际字节预算读取并校验，避免文件动态增长导致帧长失配。
+                        const int MaxClipEntries = 4096;
                         List<string> paths = new List<string>();
                         List<string> rels = new List<string>();
                         List<string> usedRels = new List<string>();
                         long total = 0;
                         foreach (string r in roots)
                         {
-                            if (total > MaxFileBytes) break;
+                            if (total > MaxFileBytes || paths.Count >= MaxClipEntries) break;
                             if (Directory.Exists(r))
                             {
+                                try
+                                {
+                                    if ((File.GetAttributes(r) & FileAttributes.ReparsePoint) != 0) continue;
+                                }
+                                catch (Exception) { continue; }
                                 string name = Path.GetFileName(r.TrimEnd('\\', '/'));
                                 if (string.IsNullOrEmpty(name)) name = "folder";
                                 // 同批不同目录下的同名文件/文件夹各自保留（F1）
                                 string relRoot = UniqueRel(usedRels, name + "/");
                                 paths.Add(r); rels.Add(relRoot);
-                                CollectClip(r, relRoot.TrimEnd('/'), paths, rels, ref total);
+                                CollectClip(r, relRoot.TrimEnd('/'), paths, rels, ref total, MaxClipEntries);
                             }
                             else if (File.Exists(r))
                             {
-                                FileInfo fi = new FileInfo(r);
+                                FileInfo fi;
+                                try
+                                {
+                                    fi = new FileInfo(r);
+                                    if ((fi.Attributes & FileAttributes.ReparsePoint) != 0) continue;
+                                }
+                                catch (Exception) { continue; }
                                 // 0 字节文件也要传（与控制端一致）
                                 if (total + fi.Length > MaxFileBytes) continue;
                                 total += fi.Length;
                                 paths.Add(r); rels.Add(UniqueRel(usedRels, fi.Name));
                             }
                         }
-                        if (paths.Count == 0) { publishingFiles = 0; return; }
+                        if (paths.Count == 0) return;
 
-                        List<byte[]> contents = new List<byte[]>(paths.Count);
-                        int size = 2;
-                        for (int i = 0; i < paths.Count; i++)
+                        List<string> finalRels = new List<string>(paths.Count);
+                        List<byte[]> finalContents = new List<byte[]>(paths.Count);
+                        long payloadSize = 2;
+                        long actualBytes = 0;
+                        for (int i = 0; i < paths.Count && finalRels.Count < ushort.MaxValue; i++)
                         {
-                            bool isDir = rels[i].EndsWith("/", StringComparison.Ordinal);
-                            byte[] c = isDir ? new byte[0] : File.ReadAllBytes(paths[i]);
-                            contents.Add(c);
-                            size += 2 + Encoding.UTF8.GetByteCount(rels[i]) + 8 + c.Length;
+                            string rel = rels[i];
+                            int nameByteLen = Encoding.UTF8.GetByteCount(rel);
+                            if (nameByteLen <= 0 || nameByteLen > ushort.MaxValue) continue;
+                            bool isDir = rel.EndsWith("/", StringComparison.Ordinal);
+                            byte[] c;
+                            if (isDir)
+                            {
+                                c = new byte[0];
+                            }
+                            else
+                            {
+                                long remain = MaxFileBytes - actualBytes;
+                                if (remain < 0) break;
+                                c = ReadFileBounded(paths[i], remain);
+                                if (c == null) continue;
+                                actualBytes += c.Length;
+                            }
+                            long entrySize = 2L + nameByteLen + 8L + c.Length;
+                            if (payloadSize + entrySize > MaxFileBytes + 1024L * 1024) break;
+                            payloadSize += entrySize;
+                            finalRels.Add(rel);
+                            finalContents.Add(c);
                         }
-                        byte[] data = new byte[size];
+                        if (finalRels.Count == 0) return;
+
+                        byte[] data = new byte[(int)payloadSize];
                         int pos = 0;
-                        data[pos++] = (byte)(paths.Count >> 8);
-                        data[pos++] = (byte)paths.Count;
-                        for (int i = 0; i < paths.Count; i++)
+                        data[pos++] = (byte)(finalRels.Count >> 8);
+                        data[pos++] = (byte)finalRels.Count;
+                        for (int i = 0; i < finalRels.Count; i++)
                         {
-                            byte[] n = Encoding.UTF8.GetBytes(rels[i]);
+                            byte[] n = Encoding.UTF8.GetBytes(finalRels[i]);
                             data[pos++] = (byte)(n.Length >> 8);
                             data[pos++] = (byte)n.Length;
                             n.CopyTo(data, pos); pos += n.Length;
-                            long len = contents[i].Length;
+                            long len = finalContents[i].Length;
                             for (int k = 0; k < 8; k++) data[pos++] = (byte)(len >> (56 - k * 8));
-                            Buffer.BlockCopy(contents[i], 0, data, pos, (int)len); pos += (int)len;
+                            if (len > 0) Buffer.BlockCopy(finalContents[i], 0, data, pos, (int)len);
+                            pos += (int)len;
                         }
-                        lastImageHash = Hash(contents[0]);
+                        lock (lk) lastImageHash = Hash(finalContents[0]);
                         Broadcast(5, data);
-                        Log.Info("clipboard files published: " + paths.Count);
+                        Log.Info("clipboard files published: " + finalRels.Count);
                     }
                     catch (Exception e) { Log.Info("clipboard files: " + e.Message); }
                     finally { publishingFiles = 0; }
@@ -635,13 +811,40 @@ namespace NewLanVnc
             return candidate;
         }
 
-        /// <summary>递归收集目录：目录项 rel 以 '/' 结尾，文件项正常路径；跳过 junction/符号链接。</summary>
-        static void CollectClip(string dir, string rel, List<string> paths, List<string> rels, ref long total)
+        static byte[] ReadFileBounded(string path, long maxBytes)
         {
+            try
+            {
+                using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                {
+                    if (fs.Length > maxBytes) return null;
+                    using (MemoryStream ms = new MemoryStream((int)Math.Min(fs.Length, 1024 * 1024)))
+                    {
+                        byte[] buf = new byte[65536];
+                        int n;
+                        long read = 0;
+                        while ((n = fs.Read(buf, 0, buf.Length)) > 0)
+                        {
+                            read += n;
+                            if (read > maxBytes) return null;
+                            ms.Write(buf, 0, n);
+                        }
+                        return ms.ToArray();
+                    }
+                }
+            }
+            catch (Exception) { return null; }
+        }
+
+        /// <summary>递归收集目录：目录项 rel 以 '/' 结尾，文件项正常路径；跳过 junction/符号链接。</summary>
+        static void CollectClip(string dir, string rel, List<string> paths, List<string> rels, ref long total, int maxEntries)
+        {
+            if (paths.Count >= maxEntries) return;
             try
             {
                 foreach (string f in Directory.EnumerateFiles(dir))
                 {
+                    if (paths.Count >= maxEntries) return;
                     try
                     {
                         FileInfo fi = new FileInfo(f);
@@ -659,13 +862,14 @@ namespace NewLanVnc
                 }
                 foreach (string d in Directory.EnumerateDirectories(dir))
                 {
+                    if (paths.Count >= maxEntries) return;
                     try
                     {
                         DirectoryInfo di = new DirectoryInfo(d);
                         if ((di.Attributes & FileAttributes.ReparsePoint) != 0) continue;
                         paths.Add(d);
                         rels.Add(rel + "/" + di.Name + "/");
-                        CollectClip(d, rel + "/" + di.Name, paths, rels, ref total);
+                        CollectClip(d, rel + "/" + di.Name, paths, rels, ref total, maxEntries);
                     }
                     catch (Exception) { }
                 }
@@ -709,7 +913,7 @@ namespace NewLanVnc
 
             lastRich = hash;
             lastText = plain;
-            lastImageHash = "";
+            lock (lk) lastImageHash = "";
             BroadcastRich(format, plain, rich);
             return true;
         }

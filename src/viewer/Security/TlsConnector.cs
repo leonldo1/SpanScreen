@@ -38,6 +38,36 @@ namespace NewLanVncViewer
             return ConnectCore(host, port, "nlv2-sas.local", true);
         }
 
+        public static TlsConnection ConnectCollabCtrl(string host, int port)
+        {
+            return ConnectCore(host, port, NewLanVnc.Collab.CollabProtocol.SniCtrl, false);
+        }
+
+        public static TlsConnection ConnectCollabVidAb(string host, int port)
+        {
+            return ConnectCore(host, port, NewLanVnc.Collab.CollabProtocol.SniVidAb, true);
+        }
+
+        public static TlsConnection ConnectCollabVidBa(string host, int port)
+        {
+            return ConnectCore(host, port, NewLanVnc.Collab.CollabProtocol.SniVidBa, true);
+        }
+
+        public static TlsConnection ConnectAppShareCtrl(string host, int port)
+        {
+            return ConnectCore(host, port, NewLanVnc.AppShare.AppShareProtocol.SniCtrl, false);
+        }
+
+        public static TlsConnection ConnectAppShareVid(string host, int port)
+        {
+            return ConnectCore(host, port, NewLanVnc.AppShare.AppShareProtocol.SniVid, true);
+        }
+
+        public static TlsConnection ConnectAudio(string host, int port)
+        {
+            return ConnectCore(host, port, NewLanVnc.Audio.AudioProtocol.Sni, true);
+        }
+
         /// <summary>
         /// requirePinned：聊天/剪贴板/SAS 这些辅助通道承载文件传输和远端文件读，
         /// 首次连接必须已经有 pin，禁止静默信任（否则可被 MITM）。

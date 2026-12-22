@@ -204,18 +204,35 @@ namespace NewLanVncViewer
             };
             preset.SelectionChanged += delegate { applyPreset(); };
 
-            // 数字框 → 选区（非法输入时保留上一次有效选区）。
-            TextChangedEventHandler boxChanged = delegate
+            // UI-11: 实时解析并校验文本框输入；越界/非法输入立即显示错误，确认时也直接按当前框值校验，绝不静默沿用旧坐标。
+            Func<int[], string> tryReadBoxes = delegate(int[] outRect)
             {
-                if (filling) return;
                 int x, y, ww, hh;
                 if (!int.TryParse((tx.Text ?? "").Trim(), out x) ||
                     !int.TryParse((ty.Text ?? "").Trim(), out y) ||
                     !int.TryParse((tw.Text ?? "").Trim(), out ww) ||
-                    !int.TryParse((th.Text ?? "").Trim(), out hh)) return;
-                if (x < 0 || y < 0 || ww <= 0 || hh <= 0) return;
-                if (x + ww > desktopW || y + hh > desktopH) return;
-                rx = x; ry = y; rw = ww; rh = hh;
+                    !int.TryParse((th.Text ?? "").Trim(), out hh))
+                    return "请输入有效的整数坐标与宽高。";
+                if (x < 0 || y < 0 || ww <= 0 || hh <= 0)
+                    return "坐标不能为负，宽度和高度必须大于 0。";
+                if ((long)x + ww > desktopW || (long)y + hh > desktopH)
+                    return "区域超出主机桌面范围，请调小宽度/高度或改坐标。";
+                outRect[0] = x; outRect[1] = y; outRect[2] = ww; outRect[3] = hh;
+                return null;
+            };
+
+            TextChangedEventHandler boxChanged = delegate
+            {
+                if (filling) return;
+                int[] parsed = new int[4];
+                string err = tryReadBoxes(parsed);
+                if (err != null)
+                {
+                    error.Text = err;
+                    error.Visibility = Visibility.Visible;
+                    return;
+                }
+                rx = parsed[0]; ry = parsed[1]; rw = parsed[2]; rh = parsed[3];
                 filling = true;
                 preset.SelectedIndex = 5;
                 filling = false;
@@ -354,18 +371,15 @@ namespace NewLanVncViewer
             ok.IsDefault = true;
             ok.Click += delegate
             {
-                if (rw <= 0 || rh <= 0)
+                int[] parsed = new int[4];
+                string err = tryReadBoxes(parsed);
+                if (err != null)
                 {
-                    error.Text = "请先框选要查看的区域。";
+                    error.Text = err;
                     error.Visibility = Visibility.Visible;
                     return;
                 }
-                if (rx + rw > desktopW || ry + rh > desktopH)
-                {
-                    error.Text = "区域超出主机桌面范围，请调小宽度/高度或改坐标。";
-                    error.Visibility = Visibility.Visible;
-                    return;
-                }
+                rx = parsed[0]; ry = parsed[1]; rw = parsed[2]; rh = parsed[3];
                 SubscreenRegion r = new SubscreenRegion();
                 r.X = rx;
                 r.Y = ry;

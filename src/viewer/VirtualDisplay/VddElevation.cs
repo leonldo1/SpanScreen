@@ -101,20 +101,75 @@ namespace NewLanVncViewer
             }
         }
 
-        static string ReadInstallError()
+        /// <summary>重新启用/重载已安装的 MttVDD 设备（用于设备曾被手动禁用后自动唤醒）。</summary>
+        public static bool Reload(out string error)
+        {
+            error = "";
+            try
+            {
+                if (VddInstaller.IsAdmin)
+                    return VddInstaller.Reload(out error);
+
+                string self = Process.GetCurrentProcess().MainModule.FileName;
+                SHELLEXECUTEINFO info = new SHELLEXECUTEINFO();
+                info.cbSize = Marshal.SizeOf(typeof(SHELLEXECUTEINFO));
+                info.fMask = SEE_MASK_NOCLOSEPROCESS;
+                info.lpVerb = "runas";
+                info.lpFile = self;
+                info.lpParameters = "--vdd-reload";
+                info.nShow = 0;
+                if (!ShellExecuteEx(ref info))
+                {
+                    int err = Marshal.GetLastWin32Error();
+                    if (err == 1223) error = "已取消管理员授权";
+                    else error = new Win32Exception(err).Message;
+                    return false;
+                }
+                try
+                {
+                    uint wait = WaitForSingleObject(info.hProcess, 60000);
+                    if (wait == WAIT_TIMEOUT)
+                    {
+                        error = "唤醒虚拟显示设备超时";
+                        return false;
+                    }
+                    uint code;
+                    GetExitCodeProcess(info.hProcess, out code);
+                    if (code != 0)
+                    {
+                        error = ReadResultError("vddreload.txt", "唤醒虚拟显示设备失败");
+                        return false;
+                    }
+                    return true;
+                }
+                finally { CloseHandle(info.hProcess); }
+            }
+            catch (Exception e)
+            {
+                error = e.Message;
+                return false;
+            }
+        }
+
+        static string ReadResultError(string fileName, string fallback)
         {
             try
             {
                 string path = Path.Combine(Environment.GetFolderPath(
                     Environment.SpecialFolder.LocalApplicationData),
-                    "NewLanVNC", "vddinstall.txt");
-                if (!File.Exists(path)) return "驱动安装失败";
+                    "NewLanVNC", fileName);
+                if (!File.Exists(path)) return fallback;
                 foreach (string line in File.ReadAllLines(path, Encoding.UTF8))
                     if (line.StartsWith("error=", StringComparison.Ordinal) && line.Length > 6)
                         return line.Substring(6);
             }
             catch (Exception) { }
-            return "驱动安装失败";
+            return fallback;
+        }
+
+        static string ReadInstallError()
+        {
+            return ReadResultError("vddinstall.txt", "驱动安装失败");
         }
 
         static bool ReadReboot()

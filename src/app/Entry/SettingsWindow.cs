@@ -97,6 +97,27 @@ namespace NewLanVnc.Entry
                 NewLanVnc.ServiceInstaller.IsInstalled ? "服务模式 · 重启后仍有效" : "临时模式 · 重启后失效",
                 NewLanVnc.ServiceInstaller.IsInstalled ? "green" : "amber"));
             left.Children.Add(RowLifetime());
+            // UI-13: 若检测到旧版本残留的「仅查看密码」(PasswordViewOnly)，提供显式清除入口。
+            if (!string.IsNullOrEmpty(RegStore.ReadEffectiveViewOnlyPassword()) ||
+                !string.IsNullOrEmpty(RegStore.ReadViewOnlyPassword()))
+            {
+                left.Children.Add(RowButton("旧版仅查看密码",
+                    "检测到历史残留的仅查看密码，清除后将在本机及下次启动协助时彻底停用",
+                    "清除", delegate
+                {
+                    if (!UiKit.Confirm(this, "清除旧版仅查看密码",
+                            "清除后将移除本机历史残留的仅查看密码；若服务模式正在运行，下次启动协助或管理员刷新时同步移除。确定清除吗？",
+                            "清除", true, "取消", false, 440))
+                        return;
+                    RegStore.WriteViewOnlyPassword(null);
+                    if (Program.IsAdmin()) RegStore.SyncViewOnlyToService();
+                    Content = Build();
+                    MessageBox.Show(this,
+                        Program.IsAdmin() ? "已清除旧版仅查看密码。"
+                            : "已清除本机记录；下次启动协助时将同步移除服务端旧密码。",
+                        "设置");
+                }));
+            }
             left.Children.Add(RowButton("接收文件夹", "下载\\LAN-VNC接收", "打开…", delegate
             {
                 string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
@@ -125,6 +146,9 @@ namespace NewLanVnc.Entry
 
             right.Children.Add(GroupTitle("通用"));
             right.Children.Add(RowTheme());
+            right.Children.Add(RowButton("AI 协同接入（MCP）",
+                "本机 MCP 地址、Stdio 配置与最新动态提示词（不绑特定 AI）",
+                "查看配置…", delegate { AppShare.AppShareMcpConfigDialog.Show(this); }));
             right.Children.Add(RowButton("日志与数据", "%LOCALAPPDATA%\\NewLanVNC 与 %APPDATA%\\NewLanVNC",
                 "打开文件夹", delegate
             {
@@ -283,8 +307,8 @@ namespace NewLanVnc.Entry
                     SelectLifetime(lifeCombo, h);
                     return;
                 }
-                int hours = idx == 0 ? 24 : idx == 1 ? 72 : idx == 2 ? 168 : 0;
-                NewLanVncViewer.ViewerSettings.WriteValue(LifetimeKey, hours.ToString());
+                int newHours = idx == 0 ? 24 : idx == 1 ? 72 : idx == 2 ? 168 : 0;
+                NewLanVncViewer.ViewerSettings.WriteValue(LifetimeKey, newHours.ToString());
             };
             return Row("协助有效期", "仅服务模式，下次启动协助时生效", lifeCombo);
         }
@@ -368,7 +392,7 @@ namespace NewLanVnc.Entry
 
         Border RowVersion()
         {
-            string ver = "5.8.0";
+            string ver = "7.0.0";
             try { ver = typeof(SettingsWindow).Assembly.GetName().Version.ToString(3); } catch (Exception) { }
             return Row("SpanScreen 跨屏", "单文件，无需安装 · v" + ver, null);
         }

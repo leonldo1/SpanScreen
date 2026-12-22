@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.IO.Compression;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Drawing;
@@ -15,7 +17,7 @@ namespace NewLanVnc
         public const int Version = 1;
 
         /// <summary>本版是否参与断点续传；false 时既不等待/发送 Resume，也不追加旧残片。</summary>
-        public const bool ResumeSupported = false;
+        public static readonly bool ResumeSupported = false;
         public const byte TypeOpen = 0x01;
         public const byte TypeAccept = 0x02;
         public const byte TypeClose = 0x03;
@@ -298,19 +300,114 @@ namespace NewLanVnc
 
     internal static class ChatFiles
     {
+        static string StripBidiAndControls(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            StringBuilder sb = null;
+            for (int i = 0; i < s.Length; i++)
+            {
+                char c = s[i];
+                bool bad = (c >= '\u202A' && c <= '\u202E') || (c >= '\u2066' && c <= '\u2069')
+                    || c == '\u200E' || c == '\u200F' || c == '\u061C' || c < 0x20;
+                if (bad)
+                {
+                    if (sb == null) { sb = new StringBuilder(s.Length); sb.Append(s, 0, i); }
+                }
+                else if (sb != null) sb.Append(c);
+            }
+            return sb == null ? s : sb.ToString();
+        }
+
+        static bool IsReservedDeviceName(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return false;
+            string stem = name;
+            int dot = stem.IndexOf('.');
+            if (dot >= 0) stem = stem.Substring(0, dot);
+            stem = stem.Trim().ToUpperInvariant();
+            switch (stem)
+            {
+                case "CON": case "PRN": case "AUX": case "NUL":
+                case "COM1": case "COM2": case "COM3": case "COM4": case "COM5":
+                case "COM6": case "COM7": case "COM8": case "COM9":
+                case "LPT1": case "LPT2": case "LPT3": case "LPT4": case "LPT5":
+                case "LPT6": case "LPT7": case "LPT8": case "LPT9":
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
         public static string SafeName(string name)
         {
-            name = Path.GetFileName(name ?? "");
+            // P3-04(e): 移除 RLO 等 Unicode 双向欺骗控制符与低位控制符
+            name = StripBidiAndControls(name ?? "");
+            name = Path.GetFileName(name);
             foreach (char c in Path.GetInvalidFileNameChars()) name = name.Replace(c, '_');
-            name = name.Trim().TrimEnd('.');
+            // AG-05: 同时剥离交错的尾随空格和点号（如 "payload.exe. ."），防止绕过后缀校验。
+            name = name.Trim().TrimEnd('.', ' ');
             if (name.Length == 0) name = "file";
             if (name.Length > 180)
             {
                 string ext = Path.GetExtension(name);
                 if (ext.Length > 20) ext = "";
                 name = name.Substring(0, 180 - ext.Length) + ext;
+                // P1-06: 超长截断后必须再次剥离尾随点号与空格，防止截出 "...exe " 绕过高危确认
+                name = name.Trim().TrimEnd('.', ' ');
+                if (name.Length == 0) name = "file";
             }
+            if (IsReservedDeviceName(name)) name = "_" + name;
             return name;
+        }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern IntPtr CreateFileW(string lpFileName, uint dwDesiredAccess, uint dwShareMode,
+            IntPtr lpSecurityAttributes, uint dwCreationDisposition, uint dwFlagsAndAttributes, IntPtr hTemplateFile);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool WriteFile(IntPtr hFile, byte[] lpBuffer, uint nNumberOfBytesToWrite,
+            out uint lpNumberOfBytesWritten, IntPtr lpOverlapped);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool CloseHandle(IntPtr hObject);
+
+        /// <summary>UI-12 / P2-19: 为网络接收落盘的文件写入 NTFS Zone.Identifier (MOTW, ZoneId=3)，并校验写结果。</summary>
+        public static bool ApplyMarkOfTheWeb(string filePath)
+        {
+            if (string.IsNullOrEmpty(filePath)) return false;
+            IntPtr h = IntPtr.Zero;
+            try
+            {
+                const uint GENERIC_WRITE = 0x40000000;
+                const uint CREATE_ALWAYS = 2;
+                const uint FILE_ATTRIBUTE_NORMAL = 0x80;
+                h = CreateFileW(filePath + ":Zone.Identifier", GENERIC_WRITE, 0, IntPtr.Zero,
+                    CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, IntPtr.Zero);
+                if (h == IntPtr.Zero || h == new IntPtr(-1))
+                {
+                    Log.Info("MOTW open failed (err=" + Marshal.GetLastWin32Error() + "): " + Path.GetFileName(filePath));
+                    return false;
+                }
+                byte[] content = Encoding.ASCII.GetBytes("[ZoneTransfer]\r\nZoneId=3\r\n");
+                uint written;
+                bool ok = WriteFile(h, content, (uint)content.Length, out written, IntPtr.Zero)
+                    && written == (uint)content.Length;
+                if (!ok)
+                    Log.Info("MOTW write incomplete (err=" + Marshal.GetLastWin32Error() + "): " + Path.GetFileName(filePath));
+                return ok;
+            }
+            catch (Exception e)
+            {
+                Log.Info("MOTW exception: " + e.Message);
+                return false;
+            }
+            finally
+            {
+                if (h != IntPtr.Zero && h != new IntPtr(-1))
+                {
+                    try { CloseHandle(h); } catch (Exception) { }
+                }
+            }
         }
 
         /// <summary>
@@ -372,24 +469,59 @@ namespace NewLanVnc
         public static bool NeedsConfirm(string name, long size)
         {
             if (size > 10L * 1024 * 1024) return true;
-            string e = Path.GetExtension(name ?? "").ToLowerInvariant();
+            // P1-06: 校验前强制剥离尾随空格和点号
+            string norm = StripBidiAndControls(name ?? "").Trim().TrimEnd('.', ' ');
+            string e = Path.GetExtension(norm).ToLowerInvariant();
+            // P1-07: 与控制端 ChatProtocol.cs 严格同步高危可执行/脚本扩展名清单
             switch (e)
             {
                 case ".exe":
                 case ".msi":
+                case ".msp":
+                case ".mst":
                 case ".bat":
                 case ".cmd":
                 case ".com":
                 case ".scr":
                 case ".pif":
                 case ".ps1":
+                case ".psm1":
+                case ".psd1":
                 case ".vbs":
+                case ".vbe":
                 case ".js":
                 case ".jse":
+                case ".wsf":
+                case ".wsh":
+                case ".wsc":
                 case ".hta":
                 case ".lnk":
                 case ".jar":
                 case ".reg":
+                case ".msc":
+                case ".cpl":
+                case ".scf":
+                case ".url":
+                case ".chm":
+                case ".application":
+                case ".appref-ms":
+                case ".settingcontent-ms":
+                case ".inf":
+                case ".ins":
+                case ".isp":
+                case ".shs":
+                case ".gadget":
+                case ".msh":
+                case ".msh1":
+                case ".msh2":
+                case ".mshxml":
+                case ".msh1xml":
+                case ".msh2xml":
+                case ".diagcab":
+                case ".iso":
+                case ".img":
+                case ".vhd":
+                case ".vhdx":
                     return true;
                 default:
                     return false;
@@ -409,8 +541,10 @@ namespace NewLanVnc
         readonly string receiveDir;
         // 反向拖拽白名单：只允许读本次探测提供过的路径（5 分钟内）
         readonly Dictionary<string, DateTime> dragOutAllow = new Dictionary<string, DateTime>();
-        struct SendItem { public int Id; public string Path; public string RelPath; }
+        struct SendItem { public int Id; public string Path; public string RelPath; public bool DeleteAfterSend; }
         readonly Queue<SendItem> sendQueue = new Queue<SendItem>();
+        // AG-14: 延迟清理 OLE 拖放临时目录（等待异步读取 CF_HDROP 的目标应用读完，再由定时器或会话结束清理）。
+        readonly List<string> pendingDropDirs = new List<string>();
         ChatSession session;
         ChatWindow form;
         bool pumping;
@@ -447,6 +581,11 @@ namespace NewLanVnc
             }
         }
 
+        internal bool IsCurrentSession(ChatSession s)
+        {
+            lock (lk) return ReferenceEquals(session, s);
+        }
+
         /// <summary>会话助手退出时关闭聊天窗；本方法在 UI 线程调用。</summary>
         public void CloseUi()
         {
@@ -456,11 +595,79 @@ namespace NewLanVnc
             try { f.Close(); } catch (Exception) { }
         }
 
+        /// <summary>AG-15: 清空发送队列并立即回收未发出的临时打包 zip，防止跨会话串发。</summary>
+        void ClearSendQueue()
+        {
+            List<string> cleanup = null;
+            lock (sendQueue)
+            {
+                while (sendQueue.Count > 0)
+                {
+                    SendItem item = sendQueue.Dequeue();
+                    if (item.DeleteAfterSend && !string.IsNullOrEmpty(item.Path))
+                    {
+                        if (cleanup == null) cleanup = new List<string>();
+                        cleanup.Add(item.Path);
+                    }
+                }
+            }
+            if (cleanup != null)
+            {
+                foreach (string p in cleanup)
+                {
+                    try { if (File.Exists(p)) File.Delete(p); } catch (Exception) { }
+                }
+            }
+        }
+
+        void CleanupPendingDropDirs()
+        {
+            string[] dirs;
+            lock (pendingDropDirs)
+            {
+                dirs = pendingDropDirs.ToArray();
+                pendingDropDirs.Clear();
+            }
+            foreach (string d in dirs)
+            {
+                try { if (Directory.Exists(d)) Directory.Delete(d, true); } catch (Exception) { }
+            }
+        }
+
+        static bool IsOwnedDropTempDir(string dir)
+        {
+            if (string.IsNullOrEmpty(dir)) return false;
+            try
+            {
+                string dropRoot = Path.GetFullPath(Path.Combine(Path.GetTempPath(), "NewLanVncDrop"))
+                    .TrimEnd('\\') + "\\";
+                string full = Path.GetFullPath(dir).TrimEnd('\\') + "\\";
+                return full.Length > dropRoot.Length
+                    && full.StartsWith(dropRoot, StringComparison.OrdinalIgnoreCase);
+            }
+            catch (Exception) { return false; }
+        }
+
+        void ScheduleDropDirCleanup(string dir)
+        {
+            if (!IsOwnedDropTempDir(dir)) return;
+            lock (pendingDropDirs) pendingDropDirs.Add(dir);
+            System.Threading.Timer t = null;
+            t = new System.Threading.Timer(delegate
+            {
+                try { if (t != null) t.Dispose(); } catch (Exception) { }
+                try { if (IsOwnedDropTempDir(dir) && Directory.Exists(dir)) Directory.Delete(dir, true); } catch (Exception) { }
+                lock (pendingDropDirs) pendingDropDirs.Remove(dir);
+            }, null, 90000, Timeout.Infinite);
+        }
+
         /// <summary>改密码/停止协助时踢掉当前聊天连接：密码换了不能让旧会话继续用。</summary>
         public void KickAll()
         {
             ChatSession s;
             lock (lk) { s = session; session = null; }
+            ClearSendQueue();
+            CleanupPendingDropDirs();
             if (s == null) return;
             s.SendClose(3);
             s.Stop();
@@ -496,12 +703,68 @@ namespace NewLanVnc
             }
         }
 
-        internal bool ConfirmReceive(string name, long size)
+        internal bool ConfirmReceive(string name, long size, string targetDir)
         {
-            // 不再弹「接收文件」确认窗：一律自动接收。
-            // 注意：这层确认原本是唯一拦截可执行文件（exe/ps1/lnk 等）的地方，
-            // 去掉后这类文件也会静默落到接收目录，审计里仍会记录 receive_done。
-            return true;
+            // P1-04 / N01-5 / N01-7: 普通办公文档/图片（非高危且 <= 10MB）继续静默接收；
+            // 高危可执行/脚本或 >10MB 文件同步确认（25 秒默认拒绝），如实显示落盘目录，超时自动撤销关闭残留窗。
+            if (!ChatFiles.NeedsConfirm(name, size)) return true;
+            string displayDir = string.IsNullOrEmpty(targetDir) ? receiveDir : targetDir;
+            using (ManualResetEventSlim done = new ManualResetEventSlim(false))
+            {
+                bool allowed = false;
+                bool posted = false;
+                int timedOut = 0;
+                object dlgLk = new object();
+                ReceiveConfirmDialog activeDlg = null;
+                UiDispatcher.Post(delegate
+                {
+                    if (Interlocked.CompareExchange(ref timedOut, 0, 0) != 0)
+                    {
+                        try { done.Set(); } catch (Exception) { }
+                        return;
+                    }
+                    posted = true;
+                    try
+                    {
+                        using (ReceiveConfirmDialog dlg = new ReceiveConfirmDialog(
+                            name, ChatFiles.FormatSize(size), displayDir))
+                        {
+                            lock (dlgLk) { activeDlg = dlg; }
+                            if (Interlocked.CompareExchange(ref timedOut, 0, 0) != 0)
+                            {
+                                dlg.DialogResult = System.Windows.Forms.DialogResult.No;
+                            }
+                            else
+                            {
+                                allowed = (dlg.ShowDialog() == System.Windows.Forms.DialogResult.Yes)
+                                    && Interlocked.CompareExchange(ref timedOut, 0, 0) == 0;
+                            }
+                        }
+                    }
+                    catch (Exception) { allowed = false; }
+                    finally
+                    {
+                        lock (dlgLk) { activeDlg = null; }
+                        try { done.Set(); } catch (Exception) { }
+                    }
+                });
+                if (!done.Wait(28000))
+                {
+                    Interlocked.Exchange(ref timedOut, 1);
+                    ReceiveConfirmDialog d;
+                    lock (dlgLk) { d = activeDlg; }
+                    if (d != null)
+                    {
+                        UiDispatcher.Post(delegate
+                        {
+                            try { if (!d.IsDisposed) { d.DialogResult = System.Windows.Forms.DialogResult.No; d.Close(); } }
+                            catch (Exception) { }
+                        });
+                    }
+                    return false;
+                }
+                return posted && allowed && Interlocked.CompareExchange(ref timedOut, 0, 0) == 0;
+            }
         }
 
         bool TryRegister(ChatSession s)
@@ -511,6 +774,8 @@ namespace NewLanVnc
                 if (session != null && session.IsRunning) return false;
                 session = s;
             }
+            // AG-15: 新会话登记前清空上一会话残留的发送队列，避免文件串发给下一位访客。
+            ClearSendQueue();
             return true;
         }
 
@@ -522,6 +787,8 @@ namespace NewLanVnc
                 if (session == s) { session = null; changed = true; }
             }
             if (!changed) return;
+            ClearSendQueue();
+            CleanupPendingDropDirs();
             Post(delegate
             {
                 Action h = PeerClosed;
@@ -653,16 +920,17 @@ namespace NewLanVnc
                             string desk = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
                             string dest = ChatFiles.UniquePath(desk, Path.GetFileName(path));
                             File.Copy(path, dest);
+                            ChatFiles.ApplyMarkOfTheWeb(dest);
                             result = 0;
                             msg = "已放到桌面";
                             try { if (File.Exists(path)) File.Delete(path); } catch (Exception) { }
                             try
                             {
                                 string dir = Path.GetDirectoryName(path);
-                                if (dir != null && dir.IndexOf("NewLanVncDrop", StringComparison.OrdinalIgnoreCase) >= 0
-                                    && Directory.Exists(dir)) Directory.Delete(dir, true);
+                                if (IsOwnedDropTempDir(dir) && Directory.Exists(dir)) Directory.Delete(dir, true);
                             }
                             catch (Exception) { }
+                            OnReceiveDone(id, Path.GetFileName(dest), dest);
                             try
                             {
                                 session.SendFrame(ChatProtocol.TypeFileDropResult,
@@ -703,12 +971,14 @@ namespace NewLanVnc
                             OleDrag.MouseUp();
                         }
                         if (src.Cancelled) { result = 2; msg = src.CancelReason; }
-                        else if (hr != 0 || effect == 0) { result = 1; msg = "目标窗口不接受文件"; }
+                        else if (!OleDrag.Copied(hr, effect)) { result = 1; msg = "目标窗口不接受文件"; }
                         else { result = 0; msg = "已放置"; }
                     }
                     catch (Exception e) { result = 3; msg = e.Message; }
 
                     // 失败不能把文件删掉：改存接收目录兜底，并把路径告诉控制端
+                    string finalSaved = path;
+                    bool savedOk = (result == 0);
                     if (result != 0)
                     {
                         try
@@ -716,24 +986,33 @@ namespace NewLanVnc
                             Directory.CreateDirectory(ReceiveDir);
                             string dest = ChatFiles.UniquePath(ReceiveDir, Path.GetFileName(path));
                             File.Move(path, dest);
+                            ChatFiles.ApplyMarkOfTheWeb(dest);
+                            finalSaved = dest;
+                            savedOk = true;
                             msg += "；已改存接收目录：" + dest;
                         }
                         catch (Exception e) { msg += "；转存也失败：" + e.Message; }
+                        // 转存完成可立即清理空临时目录（P3-04(c): 严格限定为 %TEMP%\NewLanVncDrop 子目录）
+                        try
+                        {
+                            string dir = Path.GetDirectoryName(path);
+                            if (IsOwnedDropTempDir(dir) && Directory.Exists(dir))
+                                Directory.Delete(dir, true);
+                        }
+                        catch (Exception) { }
                     }
                     else
                     {
-                        try { if (File.Exists(path)) File.Delete(path); } catch (Exception) { }
+                        // AG-14: OLE DoDragDrop 成功返回后，微信/Chrome/VS Code 等应用常异步读取 CF_HDROP，
+                        // 不能立即同步删除，改为 90 秒后延迟清理（并在会话结束时统一回收）。
+                        ScheduleDropDirCleanup(Path.GetDirectoryName(path));
                     }
-                    // 临时目录（%TEMP%\NewLanVncDrop\<id>）一并清掉，不留空目录
-                    try
-                    {
-                        string dir = Path.GetDirectoryName(path);
-                        if (dir != null &&
-                            dir.IndexOf("NewLanVncDrop", StringComparison.OrdinalIgnoreCase) >= 0 &&
-                            Directory.Exists(dir))
-                            Directory.Delete(dir, true);
-                    }
-                    catch (Exception) { }
+
+                    // P2-16 + N01-6: 补齐 OnDropFile 终态通知；OLE 成功时临时目录 90s 后会自动删除，
+                    // 传空路径让聊天卡片显示“已拖放至目标窗口”，不暴露必失效的临时路径打开按钮。
+                    if (result == 0) OnReceiveDone(id, Path.GetFileName(path), "");
+                    else if (savedOk) OnReceiveDone(id, Path.GetFileName(finalSaved), finalSaved);
+                    else OnReceiveFailed(id, Path.GetFileName(path), msg);
 
                     try
                     {
@@ -755,8 +1034,13 @@ namespace NewLanVnc
             try
             {
                 if (string.IsNullOrEmpty(target)) return;
+                target = target.Trim();
+                if (target.Length == 0) return;
                 if (kind == 0)
                 {
+                    // 浏览器类型绝不接受 UNC 或本地盘符路径，避免拼出畸形 http://\\server。
+                    if (target.StartsWith("\\\\", StringComparison.Ordinal) ||
+                        (target.Length >= 2 && target[1] == ':')) return;
                     if (!target.StartsWith("http://", StringComparison.OrdinalIgnoreCase) &&
                         !target.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
                         target = "http://" + target;
@@ -765,16 +1049,17 @@ namespace NewLanVnc
                 }
                 else
                 {
-                    // 资源管理器只允许"已存在的目录"或结构合法的 UNC 共享：
-                    // explorer.exe 打开 exe 会直接执行，/select, 等开关也能注入
+                    // AG-02: 禁止远端触发打开外部 UNC 路径（防 WebDAV/SMB RCE 与 NTLMv2 凭据外泄），
+                    // 仅允许打开本机已存在的绝对本地目录（如 C:\...）。
                     if (target.IndexOf('"') >= 0 || target.IndexOf('\r') >= 0 ||
                         target.IndexOf('\n') >= 0 || target.IndexOf('\t') >= 0 ||
                         target.IndexOf('\0') >= 0) return;
                     if (target.StartsWith("/", StringComparison.Ordinal) ||
-                        target.StartsWith("-", StringComparison.Ordinal)) return;
-                    if (File.Exists(target)) return;                 // 不允许是文件（可能被执行）
-                    if (!Directory.Exists(target) &&
-                        !target.StartsWith("\\\\", StringComparison.Ordinal)) return;
+                        target.StartsWith("-", StringComparison.Ordinal) ||
+                        target.StartsWith("\\\\", StringComparison.Ordinal) ||
+                        target.StartsWith("//", StringComparison.Ordinal)) return;
+                    if (target.Length < 3 || target[1] != ':' || (target[2] != '\\' && target[2] != '/')) return;
+                    if (File.Exists(target) || !Directory.Exists(target)) return;
                     if (!ShellLauncher.OpenFolder(target)) return;
                     Log.Audit("shell_open", "kind", "explorer", "target", target);
                 }
@@ -818,20 +1103,20 @@ namespace NewLanVnc
                             List<string> rels = new List<string>();
                             List<long> sizes = new List<long>();
                             List<bool> dirs = new List<bool>();
-                            foreach (string f in files)
+                            foreach (string fileItem in files)
                             {
-                                if (Directory.Exists(f))
+                                if (Directory.Exists(fileItem))
                                 {
-                                    string nm = Path.GetFileName(f.TrimEnd('\\', '/'));
+                                    string nm = Path.GetFileName(fileItem.TrimEnd('\\', '/'));
                                     if (string.IsNullOrEmpty(nm)) nm = "folder";
                                     // 只发顶层：控制端只按顶层拉取，递归扫描 2000 项纯属白扫
-                                    paths2.Add(f); rels.Add(nm + "\\"); sizes.Add(0); dirs.Add(true);
+                                    paths2.Add(fileItem); rels.Add(nm + "\\"); sizes.Add(0); dirs.Add(true);
                                 }
                                 else
                                 {
                                     long len = 0;
-                                    try { len = new FileInfo(f).Length; } catch (Exception) { }
-                                    paths2.Add(f); rels.Add(Path.GetFileName(f)); sizes.Add(len); dirs.Add(false);
+                                    try { len = new FileInfo(fileItem).Length; } catch (Exception) { }
+                                    paths2.Add(fileItem); rels.Add(Path.GetFileName(fileItem)); sizes.Add(len); dirs.Add(false);
                                 }
                             }
                             if (paths2.Count == 0) return;
@@ -876,6 +1161,18 @@ namespace NewLanVnc
                 DateTime t;
                 return dragOutAllow.TryGetValue(path, out t) &&
                        (DateTime.UtcNow - t).TotalMinutes < 5;
+            }
+        }
+
+        /// <summary>AG-13: 消费一次性拉取白名单项，防止 5 分钟窗口内无限重放拉取。</summary>
+        internal bool ConsumeDragOutAllowed(string path)
+        {
+            lock (dragOutAllow)
+            {
+                DateTime t;
+                if (!dragOutAllow.TryGetValue(path, out t)) return false;
+                dragOutAllow.Remove(path);
+                return (DateTime.UtcNow - t).TotalMinutes < 5;
             }
         }
 
@@ -969,6 +1266,11 @@ namespace NewLanVnc
 
         public int[] SendFiles(string[] paths, string[] relPaths = null)
         {
+            return SendFilesInternal(paths, relPaths, null);
+        }
+
+        internal int[] SendFilesInternal(string[] paths, string[] relPaths, bool[] deleteAfter)
+        {
             if (paths == null || paths.Length == 0) return new int[0];
             List<int> ids = new List<int>();
             bool start = false;
@@ -978,9 +1280,10 @@ namespace NewLanVnc
                 {
                     if (string.IsNullOrEmpty(paths[i])) continue;
                     string rel = relPaths != null && i < relPaths.Length ? relPaths[i] : "";
+                    bool del = deleteAfter != null && i < deleteAfter.Length && deleteAfter[i];
                     int id;
                     lock (lk) id = nextFileId++;
-                    sendQueue.Enqueue(new SendItem { Id = id, Path = paths[i], RelPath = rel });
+                    sendQueue.Enqueue(new SendItem { Id = id, Path = paths[i], RelPath = rel, DeleteAfterSend = del });
                     ids.Add(id);
                 }
                 if (!pumping && ids.Count > 0) { pumping = true; start = true; }
@@ -1016,6 +1319,14 @@ namespace NewLanVnc
                         if (h != null) h(id, name, message);
                     });
                 }
+                finally
+                {
+                    // AG-13: 反向拖拽临时打包 zip 无论发送成功或失败都立即删除，不泄漏 %TEMP%\nlv5_pull_*.zip。
+                    if (item.DeleteAfterSend && !string.IsNullOrEmpty(item.Path))
+                    {
+                        try { if (File.Exists(item.Path)) File.Delete(item.Path); } catch (Exception) { }
+                    }
+                }
             }
         }
 
@@ -1037,6 +1348,8 @@ namespace NewLanVnc
             });
             if (!string.IsNullOrEmpty(relPath))
                 s.SendFrame(ChatProtocol.TypeFileRelPath, ChatFrames.BuildRelPath(id, relPath));
+            // 协议对称（同 VR-10）：先登记再发 Begin，确保 0 字节或首包即被对端拒收的小文件能准确路由。
+            s.RememberSent(id, shown);
             s.SendFrame(ChatProtocol.TypeFileBegin, ChatFrames.BuildFileBegin(id, kind, fi.Name, fi.Length));
 
             // v2：等对端回报已收到多少，从断点继续；老端不回，3 秒超时后从头传。
@@ -1077,9 +1390,8 @@ namespace NewLanVnc
                     }
                 }
             }
-            // 先登记再发 End：极小文件时对端可能在 End 之后立刻回 FileError，
-            // 如果登记晚于 End，那个错误会被误判成"接收失败"。
-            s.RememberSent(id, shown);
+            // 发送 End 前再次校验对端是否已拒收（覆盖 0 字节或单块小文件秒拒竞态）。
+            if (s.FailedFileId == id) throw new Exception("对方拒绝接收，已中止");
             s.SendFrame(ChatProtocol.TypeFileEnd, ChatFrames.BuildU32(id));
             Post(delegate
             {
@@ -1217,6 +1529,8 @@ namespace NewLanVnc
                 int aid = recvId;
                 string an = recvName;
                 AbortReceive(ChatProtocol.ResumeSupported);
+                lock (drops) drops.Clear();
+                lock (relPaths) relPaths.Clear();
                 if (aid >= 0) hub.OnReceiveCancelled(aid, an ?? "", "连接已断开");
             }
         }
@@ -1263,10 +1577,20 @@ namespace NewLanVnc
                     break;
                 case ChatProtocol.TypeFileCancel:
                     {
-                        int cid = recvId;
-                        string cname = recvName;
-                        AbortReceive();
-                        if (cid >= 0) hub.OnReceiveCancelled(cid, cname ?? "", "对方已取消");
+                        // AG-15: 校验取消帧携带的文件 ID，避免误杀其他活动文件，同时清理对应 relPaths/drops。
+                        int cancelId = (p != null && p.Length >= 4) ? ChatFrames.GetU32(p, 0) : -1;
+                        if (cancelId >= 0)
+                        {
+                            lock (drops) drops.Remove(cancelId);
+                            lock (relPaths) relPaths.Remove(cancelId);
+                        }
+                        if (recvId >= 0 && (cancelId < 0 || cancelId == recvId))
+                        {
+                            int cid = recvId;
+                            string cname = recvName;
+                            AbortReceive();
+                            hub.OnReceiveCancelled(cid, cname ?? "", "对方已取消");
+                        }
                         break;
                     }
                 case ChatProtocol.TypeFileError:
@@ -1332,34 +1656,74 @@ namespace NewLanVnc
                                         // 目录先打包成 zip 再发：控制端拿到的是普通文件，
                                         // 可以直接拖到本地桌面/资源管理器，不必走虚拟流。
                                         List<string> send = new List<string>();
+                                        List<bool> deleteAfter = new List<bool>();
                                         foreach (string f in roots)
                                         {
                                             try
                                             {
-                                                // 白名单：只允许拉取本次拖拽探测提供过的路径（5 分钟内）
-                                                if (!hub.IsDragOutAllowed(f))
+                                                // AG-13: 消费一次性拉取白名单（防 5 分钟窗口无限重放），
+                                                // 打包跳过目录/文件 ReparsePoint，限制文件数与总字节，发送完毕立即删临时包。
+                                                if (!hub.ConsumeDragOutAllowed(f))
                                                 {
                                                     Log.Info("pull rejected: " + f);
                                                     continue;
                                                 }
                                                 if (Directory.Exists(f))
                                                 {
-                                                    string nm = Path.GetFileName(f.TrimEnd('\\', '/'));
+                                                    if ((File.GetAttributes(f) & FileAttributes.ReparsePoint) != 0)
+                                                    {
+                                                        Log.Info("pull skipped reparse dir: " + f);
+                                                        continue;
+                                                    }
+                                                    string nm = ChatFiles.SafeName(Path.GetFileName(f.TrimEnd('\\', '/')));
                                                     if (string.IsNullOrEmpty(nm)) nm = "folder";
                                                     string zip = Path.Combine(Path.GetTempPath(),
                                                         "nlv5_pull_" + nm + "_b0_" +
                                                         Guid.NewGuid().ToString("N").Substring(0, 8) + ".zip");
-                                                    // includeBaseDirectory=false：zip 根直接是目录内容
-                                                    // Fastest：拖拽要的是"尽快能拖"，压缩率不重要
-                                                    System.IO.Compression.ZipFile.CreateFromDirectory(
-                                                        f, zip, System.IO.Compression.CompressionLevel.Fastest, false);
-                                                    send.Add(zip);
+                                                    try
+                                                    {
+                                                        PackDirectorySafe(f, zip, 512L * 1024 * 1024, 5000);
+                                                        send.Add(zip);
+                                                        deleteAfter.Add(true);
+                                                    }
+                                                    catch (Exception pe)
+                                                    {
+                                                        try { if (File.Exists(zip)) File.Delete(zip); } catch (Exception) { }
+                                                        Log.Info("pull pack safe failed: " + pe.Message);
+                                                    }
                                                 }
-                                                else if (File.Exists(f)) send.Add(f);
+                                                else if (File.Exists(f))
+                                                {
+                                                    if ((File.GetAttributes(f) & FileAttributes.ReparsePoint) != 0)
+                                                    {
+                                                        Log.Info("pull skipped reparse file: " + f);
+                                                        continue;
+                                                    }
+                                                    send.Add(f);
+                                                    deleteAfter.Add(false);
+                                                }
                                             }
                                             catch (Exception e) { Log.Info("pull pack: " + e.Message); }
                                         }
-                                        if (send.Count > 0) hub.SendFiles(send.ToArray());
+                                        if (send.Count > 0)
+                                        {
+                                            // 防止异步打包期间原会话已断开并被新访客接替而将前访客临时包串发给新访客。
+                                            if (running && hub.IsCurrentSession(this))
+                                            {
+                                                hub.SendFilesInternal(send.ToArray(), null, deleteAfter.ToArray());
+                                            }
+                                            else
+                                            {
+                                                for (int i = 0; i < send.Count; i++)
+                                                {
+                                                    if (deleteAfter[i])
+                                                    {
+                                                        try { if (File.Exists(send[i])) File.Delete(send[i]); }
+                                                        catch (Exception) { }
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
                                     catch (Exception e) { Log.Info("pull pack outer: " + e.Message); }
                                 });
@@ -1385,15 +1749,24 @@ namespace NewLanVnc
                     }
                 case ChatProtocol.TypeMakeDir:
                     {
-                        // 控制端拖文件夹过来：先把目录树建出来，空目录才不会漏（F7）。
+                        // AG-12: 控制端拖文件夹建目录树（含空目录）必须复用 ResolveFolderRoot，
+                        // 否则随后到达的文件帧见目录已存在会改名成 "Foo (1)" 导致目录分裂。
                         if (p != null && p.Length > 0)
                         {
                             string rel = Encoding.UTF8.GetString(p).Replace('/', '\\').Trim('\\');
-                            string dir = ChatFiles.SafeJoinUnder(
-                                Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), rel);
-                            if (!string.IsNullOrEmpty(dir))
+                            string[] parts = rel.Split(new char[] { '\\' }, StringSplitOptions.RemoveEmptyEntries);
+                            if (parts.Length > 0)
                             {
-                                try { Directory.CreateDirectory(dir); } catch (Exception) { }
+                                string actualRoot = ResolveFolderRoot(parts[0]);
+                                string mappedRel = parts.Length > 1
+                                    ? actualRoot + "\\" + string.Join("\\", parts, 1, parts.Length - 1)
+                                    : actualRoot;
+                                string dir = ChatFiles.SafeJoinUnder(
+                                    Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), mappedRel);
+                                if (!string.IsNullOrEmpty(dir))
+                                {
+                                    try { Directory.CreateDirectory(dir); } catch (Exception) { }
+                                }
                             }
                         }
                         break;
@@ -1431,6 +1804,73 @@ namespace NewLanVnc
                 case ChatProtocol.TypePing:
                     SendFrame(ChatProtocol.TypePong, new byte[0]);
                     break;
+            }
+        }
+
+        /// <summary>AG-13: 安全流式打包目录为 zip，跳过所有符号链接/Junction 并强制文件数与字节上限。</summary>
+        static void PackDirectorySafe(string srcDir, string zipPath, long maxBytes, int maxFiles)
+        {
+            string rootFull = Path.GetFullPath(srcDir).TrimEnd('\\', '/');
+            long totalBytes = 0;
+            int totalFiles = 0;
+            byte[] buf = new byte[65536];
+            Queue<string> queue = new Queue<string>();
+            queue.Enqueue(rootFull);
+            using (FileStream zfs = new FileStream(zipPath, FileMode.Create, FileAccess.Write, FileShare.None))
+            using (ZipArchive arc = new ZipArchive(zfs, ZipArchiveMode.Create))
+            {
+                while (queue.Count > 0)
+                {
+                    string cur = queue.Dequeue();
+                    string[] files = null;
+                    try { files = Directory.GetFiles(cur); } catch (Exception) { }
+                    if (files != null)
+                    {
+                        for (int i = 0; i < files.Length; i++)
+                        {
+                            if (totalFiles >= maxFiles) throw new IOException("打包目录超过最大文件数限制 (" + maxFiles + ")");
+                            FileInfo fi;
+                            try
+                            {
+                                fi = new FileInfo(files[i]);
+                                if ((fi.Attributes & FileAttributes.ReparsePoint) != 0) continue;
+                            }
+                            catch (Exception) { continue; }
+                            if (totalBytes + fi.Length > maxBytes)
+                                throw new IOException("打包目录超过大小限制 (" + (maxBytes / (1024 * 1024)) + " MB)");
+                            string rel = files[i].Substring(rootFull.Length).TrimStart('\\', '/').Replace('\\', '/');
+                            if (string.IsNullOrEmpty(rel)) continue;
+                            ZipArchiveEntry entry = arc.CreateEntry(rel, CompressionLevel.Fastest);
+                            using (FileStream rfs = new FileStream(files[i], FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                            using (Stream es = entry.Open())
+                            {
+                                int n;
+                                while ((n = rfs.Read(buf, 0, buf.Length)) > 0)
+                                {
+                                    totalBytes += n;
+                                    if (totalBytes > maxBytes)
+                                        throw new IOException("打包目录超过大小限制");
+                                    es.Write(buf, 0, n);
+                                }
+                            }
+                            totalFiles++;
+                        }
+                    }
+                    string[] dirs = null;
+                    try { dirs = Directory.GetDirectories(cur); } catch (Exception) { }
+                    if (dirs != null)
+                    {
+                        for (int i = 0; i < dirs.Length; i++)
+                        {
+                            try
+                            {
+                                if ((File.GetAttributes(dirs[i]) & FileAttributes.ReparsePoint) != 0) continue;
+                                queue.Enqueue(dirs[i]);
+                            }
+                            catch (Exception) { }
+                        }
+                    }
+                }
             }
         }
 
@@ -1510,6 +1950,8 @@ namespace NewLanVnc
                     Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), relDir);
                 if (baseDir == null)
                 {
+                    lock (drops) drops.Remove(id);
+                    lock (relPaths) relPaths.Remove(id);
                     SendFrame(ChatProtocol.TypeFileError, ChatFrames.BuildError(id, "目标路径不合法"));
                     hub.OnReceiveFailed(id, name, "目标路径不合法");
                     return;
@@ -1538,9 +1980,12 @@ namespace NewLanVnc
                     else { TryDelete(targetPart); TryDelete(targetPart + ".meta"); }
                 }
 
-                // 只有从头接收才确认（续传说明上次已经确认过这个文件）
-                if (offset == 0 && !hub.ConfirmReceive(safeName, size))
+                // 只有从头接收才确认（续传说明上次已经确认过这个文件）；N01-5 如实展示实际落盘位置
+                string confirmDest = drop != null ? "远端拖放目标窗口或桌面" : baseDir;
+                if (offset == 0 && !hub.ConfirmReceive(safeName, size, confirmDest))
                 {
+                    lock (drops) drops.Remove(id);
+                    lock (relPaths) relPaths.Remove(id);
                     SendFrame(ChatProtocol.TypeFileError, ChatFrames.BuildError(id, "对方拒绝接收文件"));
                     hub.OnReceiveFailed(id, safeName, "已拒绝接收");
                     return;
@@ -1571,6 +2016,8 @@ namespace NewLanVnc
             catch (Exception e)
             {
                 recvId = -1;
+                lock (drops) drops.Remove(id);
+                lock (relPaths) relPaths.Remove(id);
                 hub.OnReceiveFailed(id, name, e.Message);
                 SendFrame(ChatProtocol.TypeFileError, ChatFrames.BuildError(id, e.Message));
             }
@@ -1648,6 +2095,9 @@ namespace NewLanVnc
                 if (recvWritten != recvSize)
                 {
                     try { if (File.Exists(recvPart)) File.Delete(recvPart); } catch (Exception) { }
+                    TryDelete(recvPart + ".meta");
+                    lock (drops) drops.Remove(recvId);
+                    lock (relPaths) relPaths.Remove(recvId);
                     SendFrame(ChatProtocol.TypeFileError, ChatFrames.BuildU32(recvId));
                     hub.OnReceiveFailed(recvId, recvName,
                         "文件不完整：" + recvWritten + "/" + recvSize + " 字节，已丢弃");
@@ -1657,6 +2107,10 @@ namespace NewLanVnc
                 if (File.Exists(final)) final = ChatFiles.UniquePath(Path.GetDirectoryName(final), recvName);
                 File.Move(recvPart, final);
                 TryDelete(recvPart + ".meta");
+                // UI-12: 为网络接收落盘的文件打上 MOTW（ZoneId=3）安全标记。
+                ChatFiles.ApplyMarkOfTheWeb(final);
+                // AG-05: 补齐 receive_done 审计日志。
+                Log.Audit("receive_done", "id", recvId, "name", recvName, "size", recvWritten, "path", final);
                 SendFrame(ChatProtocol.TypeFileAck, ChatFrames.BuildAck(recvId, recvWritten));
                 int[] drop;
                 lock (drops) { drops.TryGetValue(recvId, out drop); drops.Remove(recvId); }
@@ -1668,8 +2122,11 @@ namespace NewLanVnc
             {
                 // 字节收齐但改名/落盘失败：必须回报发送端，避免对方显示"已发出"就当成保存成功。
                 try { SendFrame(ChatProtocol.TypeFileError, ChatFrames.BuildError(id, e.Message)); } catch (Exception) { }
+                lock (drops) drops.Remove(id);
+                lock (relPaths) relPaths.Remove(id);
                 hub.OnReceiveFailed(recvId, recvName, e.Message);
                 try { if (File.Exists(recvPart)) File.Delete(recvPart); } catch (Exception) { }
+                TryDelete(recvPart + ".meta");
             }
             finally
             {
@@ -1683,12 +2140,18 @@ namespace NewLanVnc
 
         void AbortReceive(bool keepPart = false)
         {
+            int curId = recvId;
             try { if (recvStream != null) recvStream.Close(); } catch (Exception) { }
             recvStream = null;
             if (!keepPart)
             {
                 try { if (recvPart != null && File.Exists(recvPart)) File.Delete(recvPart); } catch (Exception) { }
                 try { if (recvPart != null && File.Exists(recvPart + ".meta")) File.Delete(recvPart + ".meta"); } catch (Exception) { }
+            }
+            if (curId >= 0)
+            {
+                lock (drops) drops.Remove(curId);
+                lock (relPaths) relPaths.Remove(curId);
             }
             recvId = -1;
             recvPart = null;

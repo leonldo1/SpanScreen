@@ -1,4 +1,26 @@
-# SpanScreen 6.0.0 验证基线
+# SpanScreen 7.0.0 验证基线
+
+日期：2026-12-22
+
+## 产物
+
+| 文件 | 版本 | 大小 | SHA-256 |
+|---|---|---|---|
+| `src/app/dist/SpanScreen.exe` | 7.0.0 | 5,626,368 B | `3d43fca4915a692fa8a8adde1f81d940710b9e324c09c587c355af3055867dbb` |
+
+`dist` 为构建产物，已加入 `.gitignore`，不进入源码提交。
+
+## 已验证（v7.0.0）
+
+- `src/app/build.bat`（`/langversion:5`，入编 144 个 C# 源文件）→ `BUILD_OK`
+- `src/app/tests/run_selftests.ps1` → `SELFTESTS_OK (15)`（覆盖多屏协同、AI 应用共享与远程双向音频）
+- `src/agent/tests/check_shared_policy.py` → `POLICY_OK（45 项，10MB）`
+- 三轮全量红队/安全/稳定性审计收口（P0/P1 清零；TOFU 首连核验、45 种高危文件双端确认与 MOTW、AI B 端强沙箱与原子防自批准、音频 5 重门禁、64 位 16384 / 3600 万像素高分支持、幽灵虚拟屏自动清扫）
+- 全仓库无 `System.Diagnostics.Process.Start` / `ProcessStartInfo` 调用，敏感信息扫描 0 命中
+
+---
+
+# SpanScreen 6.0.0 历史验证基线
 
 日期：2026-12-08
 

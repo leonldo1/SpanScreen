@@ -1,7 +1,10 @@
 using System;
 using System.Globalization;
 using System.IO;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Text;
+using System.Threading;
 
 namespace NewLanVnc
 {
@@ -35,6 +38,57 @@ namespace NewLanVnc
             public bool Extended;   // 是否已用过「延长 24 小时」（只允许一次）
             /// <summary>不限期：为 true 时忽略 ExpireUtc（不能用 ExpireUtc=0 表示，0 会被当成损坏）。</summary>
             public bool Unlimited;
+            /// <summary>本轮协助会话唯一标识（VS-04：绑定扩展屏/协同/应用共享免弹窗授权）。</summary>
+            public string SessionId = "";
+        }
+
+        const string StateMutexName = @"Global\NewLanVncAssistStateLock";
+
+        /// <summary>跨进程互斥执行状态文件读写（AG-18：防续期与服务 Touch 并发覆盖）。</summary>
+        static T WithStateLock<T>(Func<T> action)
+        {
+            Mutex m = null;
+            bool acquired = false;
+            try
+            {
+                bool createdNew;
+                MutexSecurity sec = new MutexSecurity();
+                sec.AddAccessRule(new MutexAccessRule(
+                    new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null),
+                    MutexRights.FullControl, AccessControlType.Allow));
+                sec.AddAccessRule(new MutexAccessRule(
+                    new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null),
+                    MutexRights.FullControl, AccessControlType.Allow));
+                m = new Mutex(false, StateMutexName, out createdNew, sec);
+                try { acquired = m.WaitOne(5000); }
+                catch (AbandonedMutexException) { acquired = true; }
+            }
+            catch (Exception)
+            {
+                try
+                {
+                    if (m == null) m = Mutex.OpenExisting(StateMutexName);
+                    try { acquired = m.WaitOne(5000); }
+                    catch (AbandonedMutexException) { acquired = true; }
+                }
+                catch (Exception) { }
+            }
+            try { return action(); }
+            finally
+            {
+                if (acquired && m != null) { try { m.ReleaseMutex(); } catch (Exception) { } }
+                if (m != null) { try { m.Dispose(); } catch (Exception) { } }
+            }
+        }
+
+        /// <summary>当前活跃协助会话的 SessionId（只读，无会话时返回空串）。</summary>
+        public static string CurrentSessionId
+        {
+            get
+            {
+                State s = Peek();
+                return s != null && !string.IsNullOrEmpty(s.SessionId) ? s.SessionId : "";
+            }
         }
 
         /// <summary>
@@ -43,32 +97,44 @@ namespace NewLanVnc
         /// </summary>
         public static void Begin(int port, string startedBy, int lifetimeHours = LifetimeHours)
         {
-            DateTime now = DateTime.UtcNow;
-            State s = new State();
-            s.StartedUtc = now;
-            if (lifetimeHours <= 0)
+            WithStateLock<bool>(delegate
             {
-                s.Unlimited = true;
-                s.ExpireUtc = DateTime.MaxValue;
-                s.LastRemainingSeconds = long.MaxValue;
-            }
-            else
-            {
-                s.ExpireUtc = now.AddHours(lifetimeHours);
-                s.LastRemainingSeconds = (long)TimeSpan.FromHours(lifetimeHours).TotalSeconds;
-            }
-            s.LastCheckUtc = now;
-            s.Port = port;
-            s.StartedBy = startedBy ?? "";
-            s.ClockFixUsed = false;
-            s.Extended = false;
-            Write(s);
-            Log.Info("assist state begin port=" + port + " expire=" + s.ExpireUtc.ToString("u"));
+                DateTime now = DateTime.UtcNow;
+                State s = new State();
+                s.StartedUtc = now;
+                if (lifetimeHours <= 0)
+                {
+                    s.Unlimited = true;
+                    s.ExpireUtc = DateTime.MaxValue;
+                    s.LastRemainingSeconds = long.MaxValue;
+                }
+                else
+                {
+                    s.ExpireUtc = now.AddHours(lifetimeHours);
+                    s.LastRemainingSeconds = (long)TimeSpan.FromHours(lifetimeHours).TotalSeconds;
+                }
+                s.LastCheckUtc = now;
+                s.Port = port;
+                s.StartedBy = startedBy ?? "";
+                s.ClockFixUsed = false;
+                s.Extended = false;
+                s.SessionId = Guid.NewGuid().ToString("N");
+                Write(s);
+                try { DisplayConsent.PublishActiveSessionId(s.SessionId); } catch (Exception) { }
+                Log.Info("assist state begin port=" + port + " expire=" + s.ExpireUtc.ToString("u"));
+                return true;
+            });
         }
 
         public static void Clear()
         {
-            try { if (File.Exists(FilePath)) File.Delete(FilePath); } catch (Exception) { }
+            WithStateLock<bool>(delegate
+            {
+                try { if (File.Exists(FilePath)) File.Delete(FilePath); } catch (Exception) { }
+                try { DisplayConsent.PublishActiveSessionId(""); } catch (Exception) { }
+                try { DisplayConsent.ClearAllAssistConsents(); } catch (Exception) { }
+                return true;
+            });
         }
 
         /// <summary>
@@ -81,45 +147,43 @@ namespace NewLanVnc
         /// </summary>
         public static State LoadValid()
         {
-            State s = Read();
-            if (s == null) return null;
-            if (s.Unlimited)
+            return WithStateLock<State>(delegate
             {
-                // 不限期：只刷新检查时间，供托盘/审计显示；不参与过期判断
-                s.LastCheckUtc = DateTime.UtcNow;
-                s.LastRemainingSeconds = long.MaxValue;
-                Write(s);
-                return s;
-            }
-            DateTime now = DateTime.UtcNow;
-            long remain = (long)(s.ExpireUtc - now).TotalSeconds;
+                State s = Read();
+                if (s == null) return null;
+                if (s.Unlimited)
+                {
+                    s.LastCheckUtc = DateTime.UtcNow;
+                    s.LastRemainingSeconds = long.MaxValue;
+                    Write(s);
+                    return s;
+                }
+                DateTime now = DateTime.UtcNow;
+                long remain = (long)(s.ExpireUtc - now).TotalSeconds;
 
-            bool back = now < s.LastCheckUtc.AddSeconds(-ClockBackSeconds);
-            long elapsed = (long)(now - s.LastCheckUtc).TotalSeconds;
-            bool forwardJump = elapsed > ClockJumpSeconds;
+                bool back = now < s.LastCheckUtc.AddSeconds(-ClockBackSeconds);
+                long elapsed = (long)(now - s.LastCheckUtc).TotalSeconds;
+                bool forwardJump = elapsed > ClockJumpSeconds;
 
-            // 回拨会让 remain 变成极大正数，必须在"未过期直接返回"之前处理，
-            // 否则后面的 back 检测永远走不到（时钟被往回调就能无限续命）。
-            // 前跳只有在"确实已经过期"时才校正：笔记本合盖 >24 小时唤醒时 remain 通常还很大，
-            // 直接按跳变砍到 1 小时会白白缩短有效期（2026-12-07 实测）。
-            bool forwardSuspect = forwardJump && remain <= 0;
-            if ((back || forwardSuspect) && !s.ClockFixUsed && s.LastRemainingSeconds > 600)
-            {
-                s.ClockFixUsed = true;
-                long give = Math.Min(s.LastRemainingSeconds, 3600);
-                s.ExpireUtc = now.AddSeconds(give);
-                s.LastCheckUtc = now;
-                s.LastRemainingSeconds = give;
-                Write(s);
-                Log.Info("assist state clock fix applied (" + (back ? "back" : "forward") +
-                    "), remaining=" + give + "s");
-                return s;
-            }
+                bool forwardSuspect = forwardJump && remain <= 0;
+                if ((back || forwardSuspect) && !s.ClockFixUsed && s.LastRemainingSeconds > 600)
+                {
+                    s.ClockFixUsed = true;
+                    long give = Math.Min(s.LastRemainingSeconds, 3600);
+                    s.ExpireUtc = now.AddSeconds(give);
+                    s.LastCheckUtc = now;
+                    s.LastRemainingSeconds = give;
+                    Write(s);
+                    Log.Info("assist state clock fix applied (" + (back ? "back" : "forward") +
+                        "), remaining=" + give + "s");
+                    return s;
+                }
 
-            if (remain > 0) return s;
+                if (remain > 0) return s;
 
-            Clear();
-            return null;
+                try { if (File.Exists(FilePath)) File.Delete(FilePath); } catch (Exception) { }
+                return null;
+            });
         }
 
         /// <summary>
@@ -138,32 +202,41 @@ namespace NewLanVnc
         /// </summary>
         public static bool ExtendOnce(out long remainingSeconds)
         {
-            remainingSeconds = 0;
-            State s = Read();
-            if (s == null || s.Extended || s.Unlimited) return false;   // 不限期无需延长
-            DateTime now = DateTime.UtcNow;
-            if (s.ExpireUtc <= now) return false;                        // 已过期，没有可延长的会话
-            s.Extended = true;
-            s.ExpireUtc = s.ExpireUtc.AddHours(LifetimeHours);
-            s.LastCheckUtc = now;
-            s.LastRemainingSeconds = (long)(s.ExpireUtc - now).TotalSeconds;
-            Write(s);
-            remainingSeconds = s.LastRemainingSeconds;
-            Log.Info("assist state extended by 24h, remaining=" + remainingSeconds + "s");
-            Log.Audit("assist_extend", "by", "local_user");
-            return true;
+            long rem = 0;
+            bool ok = WithStateLock<bool>(delegate
+            {
+                State s = Read();
+                if (s == null || s.Extended || s.Unlimited) return false;
+                DateTime now = DateTime.UtcNow;
+                if (s.ExpireUtc <= now) return false;
+                s.Extended = true;
+                s.ExpireUtc = s.ExpireUtc.AddHours(LifetimeHours);
+                s.LastCheckUtc = now;
+                s.LastRemainingSeconds = (long)(s.ExpireUtc - now).TotalSeconds;
+                Write(s);
+                rem = s.LastRemainingSeconds;
+                Log.Info("assist state extended by 24h, remaining=" + rem + "s");
+                Log.Audit("assist_extend", "by", "local_user");
+                return true;
+            });
+            remainingSeconds = rem;
+            return ok;
         }
 
         /// <summary>运行中定期刷新"最后检查时间 + 剩余秒数"，供下次启动判断时钟跳变。</summary>
         public static void Touch()
         {
-            State s = Read();
-            if (s == null) return;
-            DateTime now = DateTime.UtcNow;
-            s.LastCheckUtc = now;
-            long remain = (long)(s.ExpireUtc - now).TotalSeconds;
-            s.LastRemainingSeconds = remain > 0 ? remain : 0;
-            Write(s);
+            WithStateLock<bool>(delegate
+            {
+                State s = Read();
+                if (s == null) return false;
+                DateTime now = DateTime.UtcNow;
+                s.LastCheckUtc = now;
+                long remain = (long)(s.ExpireUtc - now).TotalSeconds;
+                s.LastRemainingSeconds = remain > 0 ? remain : 0;
+                Write(s);
+                return true;
+            });
         }
 
         static State Read()
@@ -201,6 +274,7 @@ namespace NewLanVnc
                         case "clockFixUsed": s.ClockFixUsed = v == "1"; break;
                         case "extended": s.Extended = v == "1"; break;
                         case "unlimited": s.Unlimited = v == "1"; break;
+                        case "sessionId": s.SessionId = v; break;
                     }
                 }
                 if (s.ExpireUtc == DateTime.MinValue) return null;
@@ -232,19 +306,26 @@ namespace NewLanVnc
                 sb.AppendLine("clockFixUsed=" + (s.ClockFixUsed ? "1" : "0"));
                 sb.AppendLine("extended=" + (s.Extended ? "1" : "0"));
                 sb.AppendLine("unlimited=" + (s.Unlimited ? "1" : "0"));
-                // 原子写：强制断电/重启时不会留下半截状态文件（.tmp + Replace）。
-                string tmp = FilePath + ".tmp";
+                sb.AppendLine("sessionId=" + (s.SessionId ?? ""));
+                // 原子写：使用唯一临时文件 + Replace，避免并发写踩踏（AG-18）。
+                string tmp = FilePath + "." + Guid.NewGuid().ToString("N") + ".tmp";
                 File.WriteAllText(tmp, sb.ToString(), new UTF8Encoding(false));
-                if (File.Exists(FilePath))
+                try
                 {
-                    try { File.Replace(tmp, FilePath, null); }
-                    catch (Exception)
+                    if (File.Exists(FilePath))
                     {
-                        File.Copy(tmp, FilePath, true);
-                        try { File.Delete(tmp); } catch (Exception) { }
+                        try { File.Replace(tmp, FilePath, null); }
+                        catch (Exception)
+                        {
+                            File.Copy(tmp, FilePath, true);
+                        }
                     }
+                    else File.Move(tmp, FilePath);
                 }
-                else File.Move(tmp, FilePath);
+                finally
+                {
+                    try { if (File.Exists(tmp)) File.Delete(tmp); } catch (Exception) { }
+                }
             }
             catch (Exception e) { Log.Info("assist state write: " + e.Message); }
         }

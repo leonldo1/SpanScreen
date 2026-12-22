@@ -9,6 +9,7 @@ namespace NewLanVncViewer
     {
         internal static string StartupAddress;
 
+#if !MERGED_APP
         /// <summary>清理 3 天前的拖拽/剪贴板临时目录：不清理会长期占用 C 盘。</summary>
         static void CleanOldTemp()
         {
@@ -145,5 +146,6 @@ namespace NewLanVncViewer
                 return 1;
             }
         }
+#endif
     }
 }

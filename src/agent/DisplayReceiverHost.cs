@@ -15,23 +15,23 @@ namespace NewLanVnc
         volatile bool stopped;
 
         public static DisplayReceiverHost Start(string host, int port, string password,
-            int x, int y, int w, int h)
+            int x, int y, int w, int h, byte[] authToken = null)
         {
-            DisplayReceiverHost hst = new DisplayReceiverHost(host, port, password, x, y, w, h, false, 0, false);
+            DisplayReceiverHost hst = new DisplayReceiverHost(host, port, password, x, y, w, h, false, 0, false, authToken);
             hst.thread.Start();
             return hst;
         }
 
-        /// <summary>视频模式：codec=1 JPEG（5A），codec=2 H.264（5B）；ack=逐帧回执。</summary>
-        public static DisplayReceiverHost StartVideo(int port, int w, int h, int codec, bool ack)
+        /// <summary>视频模式：codec=1 JPEG（5A），codec=2 H.264（5B）；ack=逐帧回执；authToken=32 字节本地回环握手令牌。</summary>
+        public static DisplayReceiverHost StartVideo(int port, int w, int h, int codec, bool ack, byte[] authToken = null)
         {
-            DisplayReceiverHost hst = new DisplayReceiverHost("", port, "", 0, 0, w, h, true, codec, ack);
+            DisplayReceiverHost hst = new DisplayReceiverHost("", port, "", 0, 0, w, h, true, codec, ack, authToken);
             hst.thread.Start();
             return hst;
         }
 
         DisplayReceiverHost(string host, int port, string password, int x, int y, int w, int h,
-            bool video, int codec, bool ack)
+            bool video, int codec, bool ack, byte[] authToken)
         {
             thread = new Thread(delegate()
             {
@@ -43,7 +43,7 @@ namespace NewLanVnc
                         e.Handled = true;
                         Log.Info("display receiver ui: " + e.Exception.Message);
                     };
-                    window = new DisplayReceiverWindow(host, port, password, x, y, w, h, video, codec, ack);
+                    window = new DisplayReceiverWindow(host, port, password, x, y, w, h, video, codec, ack, authToken);
                     if (stopped)
                     {
                         window.Close();

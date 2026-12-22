@@ -28,6 +28,7 @@ namespace NewLanVncViewer
         Thread ackThread;
         volatile bool ackRun;
         volatile bool ackDisabled;
+        int ackTimeouts;
         volatile bool ackDead;
         volatile bool closing;
         DateTime ackGraceUntil;
@@ -183,6 +184,9 @@ namespace NewLanVncViewer
                 {
                     int n = conn.Stream.Read(b, 0, b.Length);
                     if (n <= 0) { Log.Write("display ack loop eof"); break; }
+                    // DN-13: 收到有效 ACK 立刻恢复背压，不再因单次 300ms 抖动永久废除背压
+                    Interlocked.Exchange(ref ackTimeouts, 0);
+                    ackDisabled = false;
                     if (ackSlots == null) continue;
                     for (int i = 0; i < n; i++)
                     {
@@ -226,12 +230,18 @@ namespace NewLanVncViewer
                 if (ackSlots.Wait(300))
                 {
                     slotHeld = true;
+                    Interlocked.Exchange(ref ackTimeouts, 0);
                 }
                 else
                 {
-                    ackDisabled = true;
+                    // DN-13: 单次 300ms 网络抖动仅跳过本次等待，连续多次超时才暂退背压（收到下个 ACK 即自动恢复）
+                    int miss = Interlocked.Increment(ref ackTimeouts);
+                    if (miss >= 6)
+                    {
+                        ackDisabled = true;
+                        Log.Write("display ack consecutive timeouts=" + miss + ", temporary backoff until next ack");
+                    }
                     backpressure = false;
-                    Log.Write("display ack timeout, disable");
                 }
             }
             try
@@ -316,7 +326,8 @@ namespace NewLanVncViewer
         public void AttachEngine(Stream engine)
         {
             if (conn == null) throw new InvalidOperationException("扩展屏通道未连接");
-            relay = new RfbRegionRelay(engine, conn.Stream, RegionX, RegionY, RegionW, RegionH);
+            relay = new RfbRegionRelay(engine, conn.Stream, RegionX, RegionY, RegionW, RegionH,
+                delegate { return VddController.GetVddRfbBounds(); });
             relay.Closed += delegate
             {
                 Action h = Disconnected;

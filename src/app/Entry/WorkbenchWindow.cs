@@ -34,8 +34,33 @@ namespace NewLanVnc.Entry
         // ---- 状态 ----
         readonly Dictionary<string, NewLanVncViewer.ViewerWindow> openViews =
             new Dictionary<string, NewLanVncViewer.ViewerWindow>();
+        Collab.CollabSession activeCollab;
+        string activeCollabAddr;
+        AppShare.AppShareClientSession activeAppShare;
+        string activeAppShareAddr;
+        readonly AppShare.AppSharePermissions appSharePerms = new AppShare.AppSharePermissions
+        {
+            WorkDir = AppShare.AppSharePermissions.DefaultWorkDir(),
+            AllowFs = true,
+            AllowGui = true,
+            AllowExec = false,
+            ConfirmHighRisk = true
+        };
+        int connectMode; // 0=远程控制, 1=多屏协同, 2=应用共享
+        Collab.CollabEdge collabEdge = Collab.CollabEdge.Right;
+        StackPanel collabEdgeRow;
+        Grid appShareDirRow;
+        TextBlock appShareDirLabel;
+        TextBlock connectNote;
+        Button appSharePill;
+        StackPanel appSharePillRow;
+        bool appShareVisualKnown;
+        bool appShareVisualAllowed;
         // 同一地址只允许一个"正在连接"的请求；否则握手慢时连点会开两个窗（W7）。
         readonly HashSet<string> connecting = new HashSet<string>();
+        // UI-03: 协同与应用共享均为全局单会话，最长 50s 授权等待期必须全局单飞互斥
+        bool collabConnecting;
+        bool appShareConnecting;
         readonly List<NewLanVncViewer.HostCard> cards = new List<NewLanVncViewer.HostCard>();
         NewLanVncViewer.HostCard selectedCard;
         AssistService.Status lastStatus;
@@ -45,6 +70,7 @@ namespace NewLanVnc.Entry
         bool exiting;
         DateTime lastInviteSeqTime = DateTime.MinValue;
         uint lastInviteSeq;
+        string lastSelfCopiedText;
         string shownPendingPw;
 
         // ---- 控件 ----
@@ -70,8 +96,9 @@ namespace NewLanVnc.Entry
         TextBox portBox;
         Border addrBox;
         TextBlock addrError;
-        TextBlock pwText;
+        TextBox pwText;
         Border pwBox;
+        TextBlock pwError;
         Button btnRand;
         Button btnCopy;
         Button btnMain;
@@ -108,6 +135,7 @@ namespace NewLanVnc.Entry
         bool extVisualKnown;         // 药丸当前外观对应的授权状态（避免每 3 秒重建、压掉悬停）
         bool extVisualAllowed;
         EventWaitHandle quitEvent;
+        EventWaitHandle showEvent;
 
         WrapPanel hostGrid;
         TextBlock listCount;
@@ -212,6 +240,8 @@ namespace NewLanVnc.Entry
             Panel.SetZIndex(sessionLayer, 300);
             root.Children.Add(sessionLayer);
             sessionMenu = new UiKit.Menu(sessionLayer);
+            // UI-10: 主题重建替换了 sessionLayer，必须清掉挂在旧 Canvas 上的 sortMenu，否则排序按钮永久失灵。
+            sortMenu = null;
 
             // UIA 冒烟脚本依赖这些 Id（tests/workbench_smoke.ps1）。
             Theme.Id(this, "WorkbenchWindow");
@@ -229,6 +259,14 @@ namespace NewLanVnc.Entry
             Theme.Id(btnSettings, "SettingsButton");
             Theme.Id(pasteBox, "PasteInvite");
 
+            // 供远程控制窗「模式 → 多屏协同」直接复用同一套生命周期管理（VS-02: 透传 owner 并在建连后关闭原远控窗防冲突）。
+            NewLanVncViewer.ViewerWindow.OpenCollabHandler = delegate(string h, int p, string pw, Window owner)
+            {
+                Dispatcher.BeginInvoke((Action)delegate
+                {
+                    ConnectCollab(h, p, pw, collabEdge, true, null, owner);
+                });
+            };
             RefreshAssist();
             ReloadHosts();
         }
@@ -416,36 +454,39 @@ namespace NewLanVnc.Entry
         {
             StackPanel col = new StackPanel();
 
-            Grid head = new Grid();
-            head.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            head.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            head.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            // 标题行使用 DockPanel + WrapPanel：900px 以上单行精致对齐，640px 超窄屏自动折行不裁切「应用共享」。
+            WrapPanel head = new WrapPanel();
+            head.Orientation = Orientation.Horizontal;
+            head.VerticalAlignment = VerticalAlignment.Center;
             StackPanel titleRow = new StackPanel();
             titleRow.Orientation = Orientation.Horizontal;
+            titleRow.VerticalAlignment = VerticalAlignment.Center;
+            titleRow.Margin = new Thickness(0, 0, 12, 2);
             FrameworkElement sh = Icons.Create("shield", 16, "accent");
             sh.Margin = new Thickness(0, 0, 7, 0);
             titleRow.Children.Add(sh);
             titleRow.Children.Add(UiKit.Text("让别人连我", Theme.FsStrong, "text", true));
-            Grid.SetColumn(titleRow, 0);
             head.Children.Add(titleRow);
 
-            StackPanel hb = new StackPanel();
+            WrapPanel hb = new WrapPanel();
             hb.Orientation = Orientation.Horizontal;
+            hb.VerticalAlignment = VerticalAlignment.Center;
             Button sec = UiKit.Button(null, BtnKind.Ghost, BtnSize.Sm);
             sec.Content = UiKit.IconText("info", "安全说明", 13);
+            sec.Margin = new Thickness(0, 0, 4, 2);
             sec.Click += delegate { ShowSecurity(); };
             hb.Children.Add(sec);
             // 「扩展屏」授权药丸：默认淡红；允许后淡绿。首次点击弹确认（可勾选以后不再提醒）。
             extPill = UiKit.FlatButton(BtnSize.Sm);
             extPill.Height = Theme.HS;
             extPill.MinHeight = Theme.HS;
-            extPill.Padding = new Thickness(10, 0, 10, 0);
+            extPill.Padding = new Thickness(9, 0, 9, 0);
             UiKit.MakePill(extPill);
             extPillRow = new StackPanel();
             extPillRow.Orientation = Orientation.Horizontal;
             extPillRow.VerticalAlignment = VerticalAlignment.Center;
             extPill.Content = extPillRow;
-            extPill.Margin = new Thickness(4, 0, 0, 0);
+            extPill.Margin = new Thickness(0, 0, 4, 2);
             extPill.ToolTip = "允许对方把本机当作扩展屏：默认不允许，点一下确认授权";
             extPill.Click += delegate { OnExtPillClick(); };
             // 悬停只改透明度：不再走 Ghost 的"底色变 surface"，也就不会白一下再恢复。
@@ -453,7 +494,27 @@ namespace NewLanVnc.Entry
             extPill.MouseLeave += delegate { extPill.Opacity = 1.0; };
             extVisualKnown = false;
             hb.Children.Add(extPill);
-            Grid.SetColumn(hb, 2);
+
+            // 「应用共享」授权药丸（出借单个应用如 WorkBuddy + MCP 接入配置）
+            appSharePill = UiKit.FlatButton(BtnSize.Sm);
+            appSharePill.Height = Theme.HS;
+            appSharePill.MinHeight = Theme.HS;
+            appSharePill.Padding = new Thickness(9, 0, 9, 0);
+            UiKit.MakePill(appSharePill);
+            appSharePillRow = new StackPanel();
+            appSharePillRow.Orientation = Orientation.Horizontal;
+            appSharePillRow.VerticalAlignment = VerticalAlignment.Center;
+            appSharePill.Content = appSharePillRow;
+            appSharePill.Margin = new Thickness(0, 0, 0, 2);
+            appSharePill.ToolTip = "点对点出借单个应用（如 WorkBuddy）并配置标准 MCP 接入，不暴露本机桌面";
+            appSharePill.Click += delegate
+            {
+                if (AppShare.AppShareHostDialog.Show(this)) RefreshAssist();
+            };
+            appSharePill.MouseEnter += delegate { appSharePill.Opacity = 0.86; };
+            appSharePill.MouseLeave += delegate { appSharePill.Opacity = 1.0; };
+            appShareVisualKnown = false;
+            hb.Children.Add(appSharePill);
             head.Children.Add(hb);
             col.Children.Add(head);
             TextBlock sub = UiKit.Text("开启后，别人可以连接这台电脑", Theme.FsSub, "muted");
@@ -597,9 +658,52 @@ namespace NewLanVnc.Entry
             pg.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             pg.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             pg.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            pwText = UiKit.Text("—", 16, "text", true);
+            pwText = UiKit.Input(true, 26);
+            pwText.Text = "—";
             pwText.FontFamily = Theme.Mono;
+            pwText.FontSize = 16;
+            pwText.FontWeight = FontWeights.Bold;
+            pwText.MaxLength = PasswordPolicy.Length;
+            pwText.Padding = new Thickness(0);
+            pwText.BorderThickness = new Thickness(0);
+            pwText.Background = null;
             pwText.VerticalAlignment = VerticalAlignment.Center;
+            pwText.VerticalContentAlignment = VerticalAlignment.Center;
+            pwText.ToolTip = "连接密码（8 位可见英文/数字/符号，不可纯数字或全同字符），停止协助后可改";
+            pwText.LostFocus += delegate { CommitPassword(false); };
+            pwText.KeyDown += delegate(object s, KeyEventArgs e)
+            {
+                if (e.Key == Key.Enter)
+                {
+                    CommitPassword(false);
+                    Keyboard.ClearFocus();
+                    e.Handled = true;
+                }
+            };
+            pwText.GotKeyboardFocus += delegate
+            {
+                if (!pwText.IsReadOnly)
+                {
+                    pwBox.BorderBrush = Theme.Brush("accent");
+                    if (pwText.Text == "—")
+                    {
+                        pwText.Text = "";
+                        pwText.FontFamily = Theme.Mono;
+                        pwText.FontSize = 16;
+                        pwText.FontWeight = FontWeights.Bold;
+                    }
+                }
+            };
+            pwText.LostKeyboardFocus += delegate
+            {
+                if (pwError == null || pwError.Visibility != Visibility.Visible)
+                    pwBox.BorderBrush = Theme.Brush("borderStrong");
+            };
+            pwText.TextChanged += delegate
+            {
+                if (pwError != null && pwError.Visibility == Visibility.Visible)
+                    SetPasswordError(false, null);
+            };
             Grid.SetColumn(pwText, 0);
             pg.Children.Add(pwText);
             btnRand = UiKit.Button(null, BtnKind.Ghost, BtnSize.Sm);
@@ -614,11 +718,15 @@ namespace NewLanVnc.Entry
             pg.Children.Add(btnRand);
             Button copyPw = UiKit.IconButton("copy", "复制密码", BtnKind.Ghost, BtnSize.Sm);
             copyPw.Margin = new Thickness(4, 0, 0, 0);
-            copyPw.Click += delegate { CopyText(pwText.Text); };
+            copyPw.Click += delegate { CopyAssistPassword(); };
             Grid.SetColumn(copyPw, 2);
             pg.Children.Add(copyPw);
             pwBox.Child = pg;
             pf.Children.Add(pwBox);
+            pwError = UiKit.Text("密码需 8 位可见字符，不可纯数字或全同字符", Theme.FsHint, "redInk");
+            pwError.Margin = new Thickness(0, 4, 0, 0);
+            pwError.Visibility = Visibility.Collapsed;
+            pf.Children.Add(pwError);
             col.Children.Add(pf);
 
             assistNote = UiKit.Text("端口和密码现在可以修改；开启后把地址和密码发给对方。", Theme.FsHint, "muted", false, true);
@@ -741,6 +849,67 @@ namespace NewLanVnc.Entry
             fields.Children.Add(pf);
             col.Children.Add(fields);
 
+            // 连接模式选择：远程控制 | 多屏协同 | 应用共享
+            StackPanel modeRow = new StackPanel();
+            modeRow.Orientation = Orientation.Horizontal;
+            modeRow.Margin = new Thickness(0, 9, 0, 0);
+
+            TextBlock ml = UiKit.Text("模式", Theme.FsSub, "muted");
+            ml.VerticalAlignment = VerticalAlignment.Center;
+            ml.Margin = new Thickness(0, 0, 8, 0);
+            modeRow.Children.Add(ml);
+
+            Border modeSeg = UiKit.Segmented(new string[] { "远程控制", "多屏协同", "应用共享" }, connectMode,
+                delegate(int idx)
+                {
+                    connectMode = idx;
+                    SyncConnectModeUi();
+                });
+            Theme.Id(modeSeg, "ConnectModeSwitch");
+            modeRow.Children.Add(modeSeg);
+            col.Children.Add(modeRow);
+
+            collabEdgeRow = new StackPanel();
+            collabEdgeRow.Orientation = Orientation.Horizontal;
+            collabEdgeRow.VerticalAlignment = VerticalAlignment.Center;
+            collabEdgeRow.Margin = new Thickness(0, 7, 0, 0);
+            collabEdgeRow.Visibility = connectMode == 1 ? Visibility.Visible : Visibility.Collapsed;
+            TextBlock el = UiKit.Text("对方屏幕位于本机", Theme.FsHint, "muted");
+            el.VerticalAlignment = VerticalAlignment.Center;
+            el.Margin = new Thickness(0, 0, 8, 0);
+            collabEdgeRow.Children.Add(el);
+            Border edgeSeg = UiKit.Segmented(new string[] { "左侧", "右侧" },
+                collabEdge == Collab.CollabEdge.Left ? 0 : 1,
+                delegate(int idx)
+                {
+                    collabEdge = idx == 0 ? Collab.CollabEdge.Left : Collab.CollabEdge.Right;
+                });
+            collabEdgeRow.Children.Add(edgeSeg);
+            col.Children.Add(collabEdgeRow);
+
+            // 应用共享（借用 AI）模式下的本机工作目录与权限摘要行
+            appShareDirRow = new Grid();
+            appShareDirRow.Margin = new Thickness(0, 7, 0, 0);
+            appShareDirRow.Visibility = connectMode == 2 ? Visibility.Visible : Visibility.Collapsed;
+            appShareDirRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            appShareDirRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            appShareDirLabel = UiKit.Text("工作目录：" + appSharePerms.WorkDir, Theme.FsHint, "text2");
+            appShareDirLabel.VerticalAlignment = VerticalAlignment.Center;
+            appShareDirLabel.TextTrimming = TextTrimming.CharacterEllipsis;
+            appShareDirLabel.ToolTip = "AI 仅能读写此目录内文件，受本机终端加密/安全软件原样约束";
+            Grid.SetColumn(appShareDirLabel, 0);
+            appShareDirRow.Children.Add(appShareDirLabel);
+            Button btnPerm = UiKit.Button("目录与权限…", BtnKind.Normal, BtnSize.Sm);
+            btnPerm.Margin = new Thickness(8, 0, 0, 0);
+            btnPerm.Click += delegate
+            {
+                if (AppShare.AppShareBorrowerOptionsDialog.Show(this, appSharePerms))
+                    SyncConnectModeUi();
+            };
+            Grid.SetColumn(btnPerm, 1);
+            appShareDirRow.Children.Add(btnPerm);
+            col.Children.Add(appShareDirRow);
+
             Button connect = UiKit.Button(null, BtnKind.Primary, BtnSize.Md);
             btnConnect = connect;
             StackPanel connectRow = new StackPanel();
@@ -762,7 +931,7 @@ namespace NewLanVnc.Entry
             connectSpinner.RenderTransform = connectSpin;
             connectSpinner.Visibility = Visibility.Collapsed;
             connectRow.Children.Add(connectSpinner);
-            connectText = UiKit.Text("连接", Theme.FsBody, "onAccent", true);
+            connectText = UiKit.Text(ConnectButtonLabel(), Theme.FsBody, "onAccent", true);
             connectRow.Children.Add(connectText);
             connect.Content = connectRow;
             connect.HorizontalAlignment = HorizontalAlignment.Stretch;
@@ -811,8 +980,9 @@ namespace NewLanVnc.Entry
             };
             col.Children.Add(paste);
 
-            TextBlock note = UiKit.Text("不写端口默认 16000。默认 TLS 加密；连接标准 VNC 服务器时为明文。",
+            TextBlock note = UiKit.Text(ConnectNoteText(),
                 Theme.FsHint, "muted", false, true);
+            connectNote = note;
             note.Margin = new Thickness(0, 10, 0, 0);
             col.Children.Add(note);
 
@@ -1046,6 +1216,14 @@ namespace NewLanVnc.Entry
                             " wasRunning=" + wasRunning + " running=" + s.Running + ")");
                         DisplayConsent.Clear();
                     }
+                    if (Collab.CollabConsent.Allow)
+                    {
+                        Collab.CollabConsent.Clear();
+                    }
+                    if (AppShare.AppShareConsent.Allow)
+                    {
+                        AppShare.AppShareConsent.Clear();
+                    }
                 }
                 catch (Exception) { }
             }
@@ -1119,20 +1297,30 @@ namespace NewLanVnc.Entry
             }
             if (pwText != null)
             {
-                string pw = CurrentAssistPassword();
-                if (string.IsNullOrEmpty(pw))
+                bool locked = running || busyNow;
+                pwText.IsReadOnly = locked;
+                pwText.Cursor = locked ? Cursors.Arrow : Cursors.IBeam;
+                if (locked && pwError != null && pwError.Visibility == Visibility.Visible)
+                    SetPasswordError(false, null);
+                bool keepDraft = !locked && (pwText.IsFocused || (pwError != null && pwError.Visibility == Visibility.Visible));
+                if (!keepDraft)
                 {
-                    // 跨管理员账号提权时读不到（结果写在那个账户的目录里）。
-                    pwText.Text = running ? "由管理员账户保管" : "—";
-                    pwText.FontFamily = Theme.Font;
-                    pwText.FontSize = Theme.FsSub;
-                }
-                else
-                {
-                    pwText.Text = pw;
-                    pwText.FontFamily = Theme.Mono;
-                    pwText.FontSize = 18;
-                    pwText.FontWeight = FontWeights.Bold;
+                    string pw = CurrentAssistPassword();
+                    if (string.IsNullOrEmpty(pw))
+                    {
+                        // 跨管理员账号提权时读不到（结果写在那个账户的目录里）。
+                        pwText.Text = running ? "由管理员账户保管" : "—";
+                        pwText.FontFamily = Theme.Font;
+                        pwText.FontSize = Theme.FsSub;
+                        pwText.FontWeight = FontWeights.Normal;
+                    }
+                    else
+                    {
+                        pwText.Text = pw;
+                        pwText.FontFamily = Theme.Mono;
+                        pwText.FontSize = 16;
+                        pwText.FontWeight = FontWeights.Bold;
+                    }
                 }
             }
 
@@ -1188,6 +1376,32 @@ namespace NewLanVnc.Entry
                     : "允许对方把本机当作扩展屏：默认不允许，点一下确认授权";
             }
 
+            // 应用共享药丸：淡红=未开启，淡绿=已允许借用所选应用
+            if (appSharePill != null)
+            {
+                bool asAllow = false;
+                if (!debugUseStatus && DebugConstructionStatus == null)
+                {
+                    try { asAllow = AppShare.AppShareConsent.Allow; } catch (Exception) { }
+                }
+                string asTone = asAllow ? "greenInk" : "redInk";
+                if (!appShareVisualKnown || appShareVisualAllowed != asAllow)
+                {
+                    appShareVisualKnown = true;
+                    appShareVisualAllowed = asAllow;
+                    appSharePill.Background = Theme.Brush(asAllow ? "greenSoft" : "redSoft");
+                    appSharePill.BorderBrush = Theme.Brush(asAllow ? "greenBorder" : "redBorder");
+                    if (appSharePillRow != null)
+                    {
+                        appSharePillRow.Children.Clear();
+                        FrameworkElement aic = Icons.Create("window", 13, asTone);
+                        aic.Margin = new Thickness(0, 0, 5, 0);
+                        appSharePillRow.Children.Add(aic);
+                        appSharePillRow.Children.Add(UiKit.Text(asAllow ? "已共享应用" : "应用共享", Theme.FsSub, asTone, true));
+                    }
+                }
+            }
+
             // 顶栏胶囊
             if (pillText != null)
             {
@@ -1207,9 +1421,18 @@ namespace NewLanVnc.Entry
             if (sessionPill != null)
             {
                 int n = openViews.Count;
-                if (n > 0)
+                bool hasCollab = activeCollab != null && activeCollab.Active;
+                bool hasAppShare = activeAppShare != null && activeAppShare.Active;
+                if (n > 0 || hasCollab || hasAppShare)
                 {
-                    sessionText.Text = "正在控制 " + n + " 台";
+                    if (hasAppShare)
+                        sessionText.Text = n > 0 ? ("控制 " + n + " 台 · 应用共享") : "应用共享中";
+                    else if (n > 0 && hasCollab)
+                        sessionText.Text = "控制 " + n + " 台 · 多屏协同";
+                    else if (hasCollab)
+                        sessionText.Text = "多屏协同中";
+                    else
+                        sessionText.Text = "正在控制 " + n + " 台";
                     sessionPill.Visibility = Visibility.Visible;
                 }
                 else
@@ -1253,6 +1476,8 @@ namespace NewLanVnc.Entry
                 SetStatus("端口需在 1024–65525 之间。", true);
                 return;
             }
+            if (!CommitPassword(true))
+                return;
             int hours = 168;   // 有效期默认 7 天，设置里可改
             try { hours = SettingsWindow.ReadLifetimeHours(); } catch (Exception) { }
 
@@ -1394,11 +1619,13 @@ namespace NewLanVnc.Entry
                 return;
             }
 
-            long left;
+            long left = 0;
             bool ok;
             try { ok = AssistState.ExtendOnce(out left); } catch (Exception) { ok = false; }
             if (ok)
             {
+                // VS-05: 管理员权限下延长成功后必须同步 assist.info 剩余时间，否则界面按原 8h 倒计时提前误报“已到期”。
+                AssistService.SyncExtendedInfo(left);
                 extendUsed = true;
                 ShowToast("已延长 24 小时（本次会话仅可延长一次）");
             }
@@ -1587,11 +1814,132 @@ namespace NewLanVnc.Entry
             RefreshAssist();
         }
 
+        void SetPasswordError(bool on, string message)
+        {
+            if (pwError != null)
+            {
+                if (!string.IsNullOrEmpty(message)) pwError.Text = message;
+                pwError.Visibility = on ? Visibility.Visible : Visibility.Collapsed;
+            }
+            if (pwBox != null)
+                pwBox.BorderBrush = Theme.Brush(on ? "red" : "borderStrong");
+        }
+
+        static bool IsValidAssistPassword(string pw, out string reason)
+        {
+            if (string.IsNullOrEmpty(pw) || pw.Length != PasswordPolicy.Length)
+            {
+                reason = "密码需为 8 位字符（VNC 协议密码长度固定为 8 位）。";
+                return false;
+            }
+            for (int i = 0; i < pw.Length; i++)
+            {
+                if (pw[i] < 0x21 || pw[i] > 0x7E)
+                {
+                    reason = "密码只能包含英文字母、数字和常用符号（不含空格）。";
+                    return false;
+                }
+            }
+            if (PasswordPolicy.IsWeak(pw))
+            {
+                reason = "密码不能为纯数字或全部相同字符。";
+                return false;
+            }
+            reason = null;
+            return true;
+        }
+
+        bool CommitPassword(bool starting)
+        {
+            if (pwText == null || pwText.IsReadOnly) return true;
+            if (lastStatus != null && lastStatus.Running) return true;
+            string raw = (pwText.Text ?? "").Trim();
+            if (string.IsNullOrEmpty(raw) || raw == "—")
+            {
+                SetPasswordError(false, null);
+                if (!starting) RefreshAssist();
+                return true;
+            }
+            string current = CurrentAssistPassword() ?? "";
+            if (raw == current)
+            {
+                SetPasswordError(false, null);
+                return true;
+            }
+            string reason;
+            if (!IsValidAssistPassword(raw, out reason))
+            {
+                SetPasswordError(true, reason);
+                SetStatus(reason, true);
+                return false;
+            }
+            SetPasswordError(false, null);
+            try
+            {
+                AssistService.WritePendingPassword(raw);
+                shownPendingPw = raw;
+                if (!starting) SetStatus("密码已更新，下次启动协助时生效。", false);
+                return true;
+            }
+            catch (Exception e)
+            {
+                SetPasswordError(true, "保存密码失败：" + e.Message);
+                SetStatus("保存密码失败：" + e.Message, true);
+                return false;
+            }
+        }
+
+        bool CopyAssistPassword()
+        {
+            if ((lastStatus == null || !lastStatus.Running) && !CommitPassword(false))
+                return false;
+            string pw = CurrentAssistPassword();
+            if (string.IsNullOrEmpty(pw))
+            {
+                SetStatus("当前没有可复制的密码。", true);
+                return false;
+            }
+            return CopyText(pw);
+        }
+
+        /// <summary>自检：协助停止时输入非法密码后点复制密码，必须拦截、保留错误提示且不改剪贴板。</summary>
+        internal bool DebugCopyInvalidPasswordBlocked()
+        {
+            if (pwText == null || pwError == null) return false;
+            if (lastStatus != null && lastStatus.Running) return true;
+            string oldText = pwText.Text;
+            bool oldReadOnly = pwText.IsReadOnly;
+            string oldPending = shownPendingPw;
+            try
+            {
+                pwText.IsReadOnly = false;
+                shownPendingPw = "ValidPw9";
+                pwText.Text = "12345678"; // 纯数字弱密码
+                bool copied = CopyAssistPassword();
+                return !copied && pwError.Visibility == Visibility.Visible;
+            }
+            finally
+            {
+                shownPendingPw = oldPending;
+                pwText.Text = oldText;
+                pwText.IsReadOnly = oldReadOnly;
+                SetPasswordError(false, null);
+            }
+        }
+
         void RandomizePassword()
         {
             string pw = AssistService.NewRandomPassword();
             AssistService.WritePendingPassword(pw);
             shownPendingPw = pw;
+            SetPasswordError(false, null);
+            if (pwText != null)
+            {
+                pwText.Text = pw;
+                pwText.FontFamily = Theme.Mono;
+                pwText.FontSize = 16;
+                pwText.FontWeight = FontWeights.Bold;
+            }
             SetStatus("已生成随机密码，下次启动协助时生效。", false);
             RefreshAssist();
         }
@@ -1601,7 +1949,8 @@ namespace NewLanVnc.Entry
             if (string.IsNullOrEmpty(text) || text == "—") return false;
             if (TrySetClipboard(text))
             {
-                // 复制的是本机自己的连接信息：记下序列号，别让自动识别把自己弹出来。
+                // 复制的是本机自己的连接信息：同时记住内容和序列号，即使剪贴板工具改写序列号也不误弹。
+                lastSelfCopiedText = text;
                 try { lastInviteSeq = NewLanVncViewer.NativeClipboardWpf.GetClipboardSequenceNumber(); }
                 catch (Exception) { }
                 SetStatus("已复制。", false);
@@ -1656,6 +2005,7 @@ namespace NewLanVnc.Entry
         void CopyAll()
         {
             if (lastStatus == null) return;
+            if (!lastStatus.Running && !CommitPassword(false)) return;
             string ip = lastStatus.PrimaryIp;
             if (string.IsNullOrEmpty(ip)) { SetStatus("未检测到局域网地址。", true); return; }
             string pw = CurrentAssistPassword();
@@ -1664,16 +2014,35 @@ namespace NewLanVnc.Entry
             string exp = AssistService.ExpiryText(lastStatus.ExpireUtc);
             if (!string.IsNullOrEmpty(exp)) text += "\r\n有效期：" + exp;
 
-            // 附带机器可读的邀请链接：控制端靠它自动识别并填入地址/密码。
+            // P1-01/P1-02: 邀请信息附带本机 TLS 证书指纹，控制端粘贴后首次连接自动离线核验，0 弹窗且防 MITM。
+            string fp = "";
+            try
+            {
+                fp = NewLanVnc.RegStore.ReadTlsFingerprint(true);
+                if (string.IsNullOrEmpty(fp)) fp = NewLanVnc.RegStore.ReadTlsFingerprint(false);
+                fp = (fp ?? "").Trim().Replace(" ", "").Replace(":", "").ToUpperInvariant();
+            }
+            catch (Exception) { fp = ""; }
+            if (fp.Length >= 16)
+            {
+                string shortFp = fp.Substring(0, 4) + " " + fp.Substring(4, 4) + " "
+                    + fp.Substring(8, 4) + " " + fp.Substring(12, 4);
+                text += "\r\n证书指纹：" + shortFp;
+            }
+
+            // 附带机器可读的邀请链接：控制端靠它自动识别并填入地址/密码/证书指纹。
             string addr = ip + ":" + lastStatus.Port;
             string uri = "spanscreen://connect?addr=" + Uri.EscapeDataString(addr);
             if (!string.IsNullOrEmpty(pw)) uri += "&pw=" + Uri.EscapeDataString(pw);
             if (!string.IsNullOrEmpty(exp)) uri += "&exp=" + Uri.EscapeDataString(exp);
+            if (fp.Length >= 16) uri += "&fp=" + Uri.EscapeDataString(fp);
             text += "\r\n\r\n" + uri;
 
             if (CopyText(text))
             {
-                ShowToast("已复制邀请信息（含地址、密码、有效期）");
+                ShowToast(fp.Length >= 16
+                    ? "已复制邀请信息（含地址、密码、有效期与证书指纹）"
+                    : "已复制邀请信息（含地址、密码、有效期）");
                 btnCopy.Content = UiKit.IconText("copy", "已复制");
                 DispatcherTimer restore = new DispatcherTimer();
                 restore.Interval = TimeSpan.FromMilliseconds(1600);
@@ -1850,26 +2219,46 @@ namespace NewLanVnc.Entry
             if (s.StartsWith("[", StringComparison.Ordinal))
             {
                 int end = s.IndexOf(']');
-                if (end < 0) return false;
+                if (end <= 1) return false;
                 host = s.Substring(1, end - 1);
-                if (end + 1 < s.Length && s[end + 1] == ':')
+                if (end + 1 < s.Length)
                 {
-                    if (!int.TryParse(s.Substring(end + 2), out port)) return false;
+                    if (s[end + 1] != ':') return false;
+                    if (!int.TryParse(s.Substring(end + 2), out port) || port <= 0 || port > 65535)
+                        return false;
+                }
+                if (host.IndexOf(':') >= 0)
+                {
+                    System.Net.IPAddress ip6;
+                    if (!System.Net.IPAddress.TryParse(host, out ip6) ||
+                        ip6.AddressFamily != System.Net.Sockets.AddressFamily.InterNetworkV6)
+                        return false;
                 }
                 return host.Length > 0;
             }
+            int firstColon = s.IndexOf(':');
             colon = s.LastIndexOf(':');
-            if (colon > 0 && s.IndexOf(':') == colon)
+            if (firstColon >= 0 && firstColon != colon)
+            {
+                // UI-07: 裸 IPv6（多个冒号，无端口）须通过 IPAddress.TryParse 校验。
+                System.Net.IPAddress ip6;
+                if (!System.Net.IPAddress.TryParse(s, out ip6) ||
+                    ip6.AddressFamily != System.Net.Sockets.AddressFamily.InterNetworkV6)
+                    return false;
+                host = s;
+                return true;
+            }
+            if (colon > 0)
             {
                 string p = s.Substring(colon + 1);
                 int parsed;
-                if (int.TryParse(p, out parsed))
-                {
-                    host = s.Substring(0, colon);
-                    port = parsed;
-                    return host.Length > 0 && port > 0 && port <= 65535;
-                }
+                if (!int.TryParse(p, out parsed) || parsed <= 0 || parsed > 65535)
+                    return false;
+                host = s.Substring(0, colon);
+                port = parsed;
+                return host.Length > 0;
             }
+            if (colon == 0) return false;
             host = s;
             return host.Length > 0;
         }
@@ -1912,7 +2301,42 @@ namespace NewLanVnc.Entry
                 return;
             }
             string pw = pwVisible ? (cPlain.Text ?? "") : (cPw.Password ?? "");
-            Connect(host, port, pw, false);
+            if (connectMode == 1)
+                ConnectCollab(host, port, pw, collabEdge, true, null);
+            else if (connectMode == 2)
+                ConnectAppShare(host, port, pw, true, null);
+            else
+                Connect(host, port, pw, false);
+        }
+
+        string ConnectButtonLabel()
+        {
+            if (connectMode == 1) return "开启多屏协同";
+            if (connectMode == 2) return "借用对方应用";
+            return "连接";
+        }
+
+        string ConnectNoteText()
+        {
+            if (connectMode == 1)
+                return "双机保留各自桌面：键鼠跨屏穿越、双向剪贴板、应用窗口互拖（Ctrl+Alt+方向键可一键送窗）。";
+            if (connectMode == 2)
+                return "只拉取对方勾选的 AI/应用窗口到本机桌面；AI 文件读写严格锁死在上方选定目录内。";
+            return "不写端口默认 16000。默认 TLS 加密；连接标准 VNC 服务器时为明文。";
+        }
+
+        void SyncConnectModeUi()
+        {
+            if (collabEdgeRow != null)
+                collabEdgeRow.Visibility = connectMode == 1 ? Visibility.Visible : Visibility.Collapsed;
+            if (appShareDirRow != null)
+                appShareDirRow.Visibility = connectMode == 2 ? Visibility.Visible : Visibility.Collapsed;
+            if (appShareDirLabel != null)
+                appShareDirLabel.Text = "工作目录：" + (appSharePerms.WorkDir ?? "");
+            if (connectText != null && (btnConnect == null || btnConnect.IsEnabled))
+                connectText.Text = ConnectButtonLabel();
+            if (connectNote != null)
+                connectNote.Text = ConnectNoteText();
         }
 
         void PasteInvite()
@@ -1944,7 +2368,8 @@ namespace NewLanVnc.Entry
         void SetConnectBusy(bool on)
         {
             if (btnConnect != null) btnConnect.IsEnabled = !on;
-            if (connectText != null) connectText.Text = on ? "正在连接…" : "连接";
+            if (connectText != null)
+                connectText.Text = on ? "正在连接…" : ConnectButtonLabel();
             if (connectLinkIcon != null)
                 connectLinkIcon.Visibility = on ? Visibility.Collapsed : Visibility.Visible;
             if (connectSpinner != null)
@@ -1966,7 +2391,8 @@ namespace NewLanVnc.Entry
         void Connect(string host, int port, string password, bool plain, bool remember = true,
             NewLanVncViewer.HostCard card = null)
         {
-            string key = host + ":" + port;
+            // UI-07: IPv6 地址落盘与会话键必须保持 [host]:port 格式，避免剥离括号损坏历史记录。
+            string key = FormatHostPort(host, port);
             NewLanVncViewer.ViewerWindow opened;
             if (openViews.TryGetValue(key, out opened))
             {
@@ -2028,6 +2454,244 @@ namespace NewLanVnc.Entry
             });
         }
 
+        void ConnectCollab(string host, int port, string password, Collab.CollabEdge edge,
+            bool remember, NewLanVncViewer.HostCard card, Window dialogOwner = null)
+        {
+            string key = FormatHostPort(host, port);
+            Window ownerWin = (dialogOwner != null && dialogOwner.IsVisible) ? dialogOwner : (IsVisible ? (Window)this : null);
+            if (activeCollab != null && activeCollab.Active)
+            {
+                SetStatus("当前已在多屏协同中（" + (activeCollabAddr ?? "") + "），请先断开后再连新设备。", true);
+                return;
+            }
+            if (collabConnecting || connecting.Contains(key))
+            {
+                SetStatus("正在建立多屏协同连接，请稍候…", false);
+                return;
+            }
+            if (string.IsNullOrEmpty(password))
+            {
+                NewLanVncViewer.ConnectDialog.Result r =
+                    NewLanVncViewer.ConnectDialog.Ask(ownerWin ?? this, key, null, false);
+                if (r == null) return;
+                password = r.Password;
+                remember = r.Remember;
+            }
+
+            SetStatus("正在建立多屏协同 " + key + "（等待对方确认）…", false);
+            SetConnectBusy(true);
+            collabConnecting = true;
+            connecting.Add(key);
+            Task.Run(delegate
+            {
+                Collab.CollabSession session = null;
+                try
+                {
+                    session = Collab.CollabConnector.Connect(host, port, password, edge, ownerWin ?? this, false);
+                    if (exiting)
+                    {
+                        try { session.Dispose(); } catch (Exception) { }
+                        return;
+                    }
+                    try
+                    {
+                        Dispatcher.BeginInvoke(new Action(delegate
+                        {
+                            collabConnecting = false;
+                            connecting.Remove(key);
+                            SetConnectBusy(false);
+                            // UI-03: 授权等待期若主程序已退出，立即释放钩子与 VDD 绝不泄漏
+                            if (exiting || !IsLoaded)
+                            {
+                                try { session.Dispose(); } catch (Exception) { }
+                                return;
+                            }
+                            if (activeCollab != null)
+                            {
+                                try { activeCollab.Stop("切换到新协同会话"); } catch (Exception) { }
+                            }
+                            activeCollab = session;
+                            activeCollabAddr = key;
+                            // VS-02: 若存在针对同一目标（或触发切换）的 RFB 远程控制窗，自动关闭以避免双套键鼠钩子与剪贴板互抢
+                            NewLanVncViewer.ViewerWindow existingView;
+                            if (openViews.TryGetValue(key, out existingView) && existingView != null)
+                            {
+                                try { existingView.Close(); } catch (Exception) { }
+                            }
+                            else if (dialogOwner is NewLanVncViewer.ViewerWindow)
+                            {
+                                try { dialogOwner.Close(); } catch (Exception) { }
+                            }
+                            session.Closed += delegate(string reason)
+                            {
+                                Dispatcher.BeginInvoke(new Action(delegate
+                                {
+                                    if (ReferenceEquals(activeCollab, session))
+                                    {
+                                        activeCollab = null;
+                                        activeCollabAddr = null;
+                                    }
+                                    if (exiting) return;
+                                    SetStatus("多屏协同已结束：" + reason, false);
+                                    RefreshAssist();
+                                    ReloadHosts();
+                                }));
+                            };
+                            if (card != null) card.SetState(NewLanVncViewer.HostCardState.Connected);
+                            TouchHost(key, password, remember);
+                            string stageNote = session.StageActive
+                                ? "已开启多屏协同（键鼠穿越 + 窗口互拖已就绪）"
+                                : "已开启多屏协同（双向键鼠与剪贴板已就绪）";
+                            SetStatus(stageNote + "：" + key, false);
+                            ShowToast(stageNote);
+                            RefreshAssist();
+                            ReloadHosts();
+                        }));
+                    }
+                    catch (Exception)
+                    {
+                        try { session.Dispose(); } catch (Exception) { }
+                    }
+                }
+                catch (Exception e)
+                {
+                    if (session != null) { try { session.Dispose(); } catch (Exception) { } }
+                    string msg = e.Message;
+                    Log.Info("collab connect failed (" + key + "): " + msg);
+                    Dispatcher.BeginInvoke(new Action(delegate
+                    {
+                        collabConnecting = false;
+                        connecting.Remove(key);
+                        SetConnectBusy(false);
+                        if (exiting) return;
+                        if (card != null) card.SetState(NewLanVncViewer.HostCardState.Failed);
+                        SetStatus("多屏协同失败：" + msg, true);
+                    }));
+                }
+            });
+        }
+
+        void ConnectAppShare(string host, int port, string password, bool remember, NewLanVncViewer.HostCard card)
+        {
+            string key = FormatHostPort(host, port);
+            if (activeAppShare != null && activeAppShare.Active)
+            {
+                SetStatus("当前已处于应用共享中（" + (activeAppShareAddr ?? "") + "），请先断开。", true);
+                return;
+            }
+            if (appShareConnecting || connecting.Contains(key))
+            {
+                SetStatus("正在建立应用共享连接，请稍候…", false);
+                return;
+            }
+            if (string.IsNullOrEmpty(password))
+            {
+                NewLanVncViewer.ConnectDialog.Result r =
+                    NewLanVncViewer.ConnectDialog.Ask(this, key, null, false);
+                if (r == null) return;
+                password = r.Password;
+                remember = r.Remember;
+            }
+
+            AppShare.AppSharePermissions sessionPerms = new AppShare.AppSharePermissions
+            {
+                WorkDir = string.IsNullOrEmpty(appSharePerms.WorkDir)
+                    ? AppShare.AppSharePermissions.DefaultWorkDir() : appSharePerms.WorkDir,
+                AllowFs = appSharePerms.AllowFs,
+                AllowGui = appSharePerms.AllowGui,
+                AllowExec = appSharePerms.AllowExec,
+                ConfirmHighRisk = appSharePerms.ConfirmHighRisk
+            };
+
+            SetStatus("正在请求借用 " + key + " 的共享应用（等待对方确认）…", false);
+            SetConnectBusy(true);
+            appShareConnecting = true;
+            connecting.Add(key);
+            Task.Run(delegate
+            {
+                AppShare.AppShareClientSession session = null;
+                try
+                {
+                    session = AppShare.AppShareConnector.Connect(host, port, password, sessionPerms, this);
+                    if (exiting)
+                    {
+                        try { session.Dispose(); } catch (Exception) { }
+                        return;
+                    }
+                    try
+                    {
+                        Dispatcher.BeginInvoke(new Action(delegate
+                        {
+                            appShareConnecting = false;
+                            connecting.Remove(key);
+                            SetConnectBusy(false);
+                            // UI-03: 授权等待期若主程序已退出，立即释放资源绝不泄漏
+                            if (exiting || !IsLoaded)
+                            {
+                                try { session.Dispose(); } catch (Exception) { }
+                                return;
+                            }
+                            if (activeAppShare != null)
+                            {
+                                try { activeAppShare.Stop("切换到新应用共享会话"); } catch (Exception) { }
+                            }
+                            activeAppShare = session;
+                            activeAppShareAddr = key;
+                            session.Closed += delegate(string reason)
+                            {
+                                Dispatcher.BeginInvoke(new Action(delegate
+                                {
+                                    if (ReferenceEquals(activeAppShare, session))
+                                    {
+                                        activeAppShare = null;
+                                        activeAppShareAddr = null;
+                                    }
+                                    if (exiting) return;
+                                    SetStatus("应用共享已结束：" + reason, false);
+                                    RefreshAssist();
+                                    ReloadHosts();
+                                }));
+                            };
+                            if (card != null) card.SetState(NewLanVncViewer.HostCardState.Connected);
+                            TouchHost(key, password, remember);
+                            SetStatus("已接入共享应用（" + session.SharedAppSummary + "）· 目录：" + sessionPerms.WorkDir, false);
+                            ShowToast("已连接共享应用，可点顶部「复制协同提示词」贴进 AI 对话");
+                            RefreshAssist();
+                            ReloadHosts();
+                        }));
+                    }
+                    catch (Exception)
+                    {
+                        try { session.Dispose(); } catch (Exception) { }
+                    }
+                }
+                catch (Exception e)
+                {
+                    if (session != null) { try { session.Dispose(); } catch (Exception) { } }
+                    string msg = e.Message;
+                    Log.Info("appshare connect failed (" + key + "): " + msg);
+                    Dispatcher.BeginInvoke(new Action(delegate
+                    {
+                        appShareConnecting = false;
+                        connecting.Remove(key);
+                        SetConnectBusy(false);
+                        if (exiting) return;
+                        if (card != null) card.SetState(NewLanVncViewer.HostCardState.Failed);
+                        SetStatus("应用共享失败：" + msg, true);
+                    }));
+                }
+            });
+        }
+
+        static string FormatHostPort(string host, int port)
+        {
+            if (string.IsNullOrEmpty(host)) return ":" + port;
+            string h = host.Trim();
+            if (h.IndexOf(':') >= 0 && !h.StartsWith("[", StringComparison.Ordinal))
+                return "[" + h + "]:" + port;
+            return h + ":" + port;
+        }
+
         void OpenViewer(NewLanVncViewer.RfbClient client, string addr)
         {
             NewLanVncViewer.ViewerWindow v = new NewLanVncViewer.ViewerWindow(client, addr);
@@ -2062,17 +2726,56 @@ namespace NewLanVnc.Entry
             catch (Exception) { }
         }
 
-        /// <summary>会话胶囊：列出所有远程窗口，点一项切过去（替代按标题猜第一个）。</summary>
+        /// <summary>会话胶囊：列出所有远程窗口与多屏协同会话。</summary>
         void ShowSessionMenu()
         {
             if (sessionMenu == null || sessionPill == null) return;
             if (sessionMenu.IsOpenFor(sessionPill)) { sessionMenu.Hide(); return; }
             sessionMenu.Clear();
-            sessionMenu.AddTitle("远程会话 · " + openViews.Count + " 个");
-            foreach (KeyValuePair<string, NewLanVncViewer.ViewerWindow> kv in openViews)
+            bool hasCollab = activeCollab != null && activeCollab.Active;
+            bool hasAppShare = activeAppShare != null && activeAppShare.Active;
+            if (hasAppShare)
             {
-                string addr = kv.Key;
-                sessionMenu.AddItem("window", addr, delegate { ActivateView(addr); }, false, false, "切换");
+                sessionMenu.AddTitle("应用共享 · " + (activeAppShareAddr ?? ""));
+                sessionMenu.AddItem("copy", "复制最新协同提示词", delegate
+                {
+                    if (activeAppShare != null)
+                    {
+                        activeAppShare.CopyDynamicPrompt();
+                        ShowToast("已复制动态协同提示词");
+                    }
+                });
+                sessionMenu.AddItem("x", "断开应用共享", delegate
+                {
+                    if (activeAppShare != null) activeAppShare.Stop("用户断开");
+                }, true);
+                if (hasCollab || openViews.Count > 0) sessionMenu.AddSeparator();
+            }
+            if (hasCollab)
+            {
+                sessionMenu.AddTitle("多屏协同 · " + (activeCollabAddr ?? ""));
+                sessionMenu.AddItem("displays", "推送当前活动窗到对方", delegate
+                {
+                    if (activeCollab != null) activeCollab.PushForegroundOrReturn();
+                });
+                sessionMenu.AddItem("refresh", "拉回全部跨屏窗口", delegate
+                {
+                    if (activeCollab != null) activeCollab.RecallAllMigratedWindows();
+                });
+                sessionMenu.AddItem("x", "断开多屏协同", delegate
+                {
+                    if (activeCollab != null) activeCollab.Stop("用户断开");
+                }, true);
+                if (openViews.Count > 0) sessionMenu.AddSeparator();
+            }
+            if (openViews.Count > 0)
+            {
+                sessionMenu.AddTitle("远程会话 · " + openViews.Count + " 个");
+                foreach (KeyValuePair<string, NewLanVncViewer.ViewerWindow> kv in openViews)
+                {
+                    string addr = kv.Key;
+                    sessionMenu.AddItem("window", addr, delegate { ActivateView(addr); }, false, false, "切换");
+                }
             }
             sessionMenu.Show(sessionPill);
         }
@@ -2121,6 +2824,8 @@ namespace NewLanVnc.Entry
             {
                 NewLanVncViewer.HostCard card = new NewLanVncViewer.HostCard(e);
                 card.ConnectRequested += delegate(NewLanVncViewer.HostCard c) { ConnectCard(c); };
+                card.CollabRequested += delegate(NewLanVncViewer.HostCard c) { ConnectCardCollab(c); };
+                card.AppShareRequested += delegate(NewLanVncViewer.HostCard c) { ConnectCardAppShare(c); };
                 card.DoubleClicked += delegate(NewLanVncViewer.HostCard c) { ConnectCard(c); };
                 card.RenameRequested += delegate(NewLanVncViewer.HostCard c) { RenameHost(c); };
                 card.DeleteRequested += delegate(NewLanVncViewer.HostCard c) { DeleteHost(c); };
@@ -2142,6 +2847,24 @@ namespace NewLanVnc.Entry
                     if (hostFilter == 0) UpdateHostCount();
                     else ApplyHostView();
                 };
+                // UI-04: 重建卡片时按当前活跃会话（远程控制 / 多屏协同 / 应用共享 / 正在连接）还原状态，
+                // 避免连接成功后 ReloadHosts 把卡片抹回默认 Idle。
+                string normAddr = e.Address ?? "";
+                string parsedHost;
+                int parsedPort;
+                if (ParseAddress(normAddr, out parsedHost, out parsedPort))
+                    normAddr = FormatHostPort(parsedHost, parsedPort);
+                bool isConnected = openViews.ContainsKey(normAddr)
+                    || (!string.IsNullOrEmpty(e.Address) && openViews.ContainsKey(e.Address))
+                    || (activeCollab != null && (string.Equals(activeCollabAddr, normAddr, StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(activeCollabAddr, e.Address, StringComparison.OrdinalIgnoreCase)))
+                    || (activeAppShare != null && (string.Equals(activeAppShareAddr, normAddr, StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(activeAppShareAddr, e.Address, StringComparison.OrdinalIgnoreCase)));
+                if (isConnected)
+                    card.SetState(NewLanVncViewer.HostCardState.Connected);
+                else if (connecting.Contains(normAddr)
+                    || (!string.IsNullOrEmpty(e.Address) && connecting.Contains(e.Address)))
+                    card.SetState(NewLanVncViewer.HostCardState.Connecting);
                 cards.Add(card);
             }
             ApplyHostView();
@@ -2229,7 +2952,7 @@ namespace NewLanVnc.Entry
             if (forceDialog || string.IsNullOrEmpty(card.Entry.Password))
             {
                 NewLanVncViewer.ConnectDialog.Result r = NewLanVncViewer.ConnectDialog.Ask(
-                    this, host + ":" + port, card.Entry.Password, card.Entry.Plain);
+                    this, FormatHostPort(host, port), card.Entry.Password, card.Entry.Plain);
                 if (r == null) return;
                 card.SetState(NewLanVncViewer.HostCardState.Connecting);
                 Connect(host, port, r.Password, r.PlainVnc, r.Remember, card);
@@ -2237,6 +2960,42 @@ namespace NewLanVnc.Entry
             }
             card.SetState(NewLanVncViewer.HostCardState.Connecting);
             Connect(host, port, card.Entry.Password, card.Entry.Plain, true, card);
+        }
+
+        void ConnectCardCollab(NewLanVncViewer.HostCard card)
+        {
+            string host;
+            int port;
+            if (!ParseAddress(card.Entry.Address, out host, out port))
+            {
+                SetStatus("地址无效：" + card.Entry.Address, true);
+                return;
+            }
+            if (IsSelfEndpoint(host, port))
+            {
+                SetStatus("这是本机正在监听的端口，不能连接自己。", true);
+                return;
+            }
+            card.SetState(NewLanVncViewer.HostCardState.Connecting);
+            ConnectCollab(host, port, card.Entry.Password, collabEdge, true, card);
+        }
+
+        void ConnectCardAppShare(NewLanVncViewer.HostCard card)
+        {
+            string host;
+            int port;
+            if (!ParseAddress(card.Entry.Address, out host, out port))
+            {
+                SetStatus("地址无效：" + card.Entry.Address, true);
+                return;
+            }
+            if (IsSelfEndpoint(host, port))
+            {
+                SetStatus("这是本机正在监听的端口，不能连接自己。", true);
+                return;
+            }
+            card.SetState(NewLanVncViewer.HostCardState.Connecting);
+            ConnectAppShare(host, port, card.Entry.Password, true, card);
         }
 
         void AddHost()
@@ -2449,8 +3208,13 @@ namespace NewLanVnc.Entry
                 text = System.Windows.Clipboard.GetText();
             }
             catch (Exception) { return; }
+            if (!string.IsNullOrEmpty(lastSelfCopiedText) && string.Equals(text, lastSelfCopiedText, StringComparison.Ordinal))
+                return;
             string address, password, expiry;
             if (!NewLanVncViewer.InviteParser.TryParse(text, out address, out password, out expiry)) return;
+            int ownPort = lastStatus != null ? lastStatus.Port : 0;
+            if (NewLanVncViewer.InviteParser.IsSelfInvite(address, password, ownPort, CurrentAssistPassword()))
+                return;
 
             // 是连接信息：填进右卡并弹确认框（显示地址/密码/有效期，不自动连）。
             cAddr.Text = address;
@@ -2562,6 +3326,28 @@ namespace NewLanVnc.Entry
             }
             catch (Exception) { }
 
+            // UI-14: 创建并监听跨实例唤起命名事件，第二实例直接 Set 事件唤起，无需走脆弱的标题查找。
+            try
+            {
+                showEvent = new EventWaitHandle(false, EventResetMode.AutoReset, ShowEventName);
+                Thread showThread = new Thread(delegate()
+                {
+                    while (!exiting)
+                    {
+                        try
+                        {
+                            if (!showEvent.WaitOne(500)) continue;
+                            if (exiting) return;
+                            Dispatcher.BeginInvoke(new Action(delegate { ShowFromTray(); }));
+                        }
+                        catch (Exception) { return; }
+                    }
+                });
+                showThread.IsBackground = true;
+                showThread.Start();
+            }
+            catch (Exception) { }
+
             cAddr.Focus();
             ApplyStartupAddress();
         }
@@ -2647,7 +3433,12 @@ namespace NewLanVnc.Entry
             try { if (probeTimer != null) probeTimer.Stop(); } catch (Exception) { }
             try { if (clipTimer != null) clipTimer.Stop(); } catch (Exception) { }
             try { if (quitEvent != null) { quitEvent.Set(); quitEvent.Dispose(); quitEvent = null; } } catch (Exception) { }
+            try { if (showEvent != null) { showEvent.Set(); showEvent.Dispose(); showEvent = null; } } catch (Exception) { }
             Theme.Changed -= OnThemeChanged;
+            try { if (activeCollab != null) activeCollab.Stop("程序退出"); } catch (Exception) { }
+            activeCollab = null;
+            try { if (activeAppShare != null) activeAppShare.Stop("程序退出"); } catch (Exception) { }
+            activeAppShare = null;
             foreach (NewLanVncViewer.ViewerWindow v in openViews.Values)
             {
                 try { v.Close(); } catch (Exception) { }

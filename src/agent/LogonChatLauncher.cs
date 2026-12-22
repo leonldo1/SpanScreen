@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -117,28 +118,30 @@ namespace NewLanVnc
                 PROCESS_INFORMATION pi;
                 string cmd = "\"" + exe + "\" --logon-chat";
 
-                string old = Environment.GetEnvironmentVariable("NEWLANVNC_AGENT_TOKEN");
-                Environment.SetEnvironmentVariable("NEWLANVNC_AGENT_TOKEN", token);
-                bool ok;
+                IntPtr envToken = IntPtr.Zero;
                 try
                 {
-                    ok = CreateProcessAsUserW(dupToken, exe, cmd, IntPtr.Zero, IntPtr.Zero,
-                        false, CREATE_UNICODE_ENVIRONMENT, IntPtr.Zero,
+                    // AG-10: 使用独立环境块传递令牌，禁止读写进程全局环境变量导致并发竞态或子进程泄露。
+                    CreateEnvironmentBlock(out env, dupToken, false);
+                    envToken = AddEnvVar(env, "NEWLANVNC_AGENT_TOKEN", token);
+                    IntPtr launchEnv = envToken != IntPtr.Zero ? envToken : env;
+                    bool ok = CreateProcessAsUserW(dupToken, exe, cmd, IntPtr.Zero, IntPtr.Zero,
+                        false, CREATE_UNICODE_ENVIRONMENT, launchEnv,
                         Path.GetDirectoryName(exe), ref si, out pi);
+                    if (!ok)
+                    {
+                        Log.Info("logon chat: CreateProcessAsUser " + Marshal.GetLastWin32Error());
+                        return false;
+                    }
+                    Log.Info("logon chat started pid=" + pi.dwProcessId + " session=" + session);
+                    try { CloseHandle(pi.hProcess); } catch (Exception) { }
+                    try { CloseHandle(pi.hThread); } catch (Exception) { }
+                    return true;
                 }
                 finally
                 {
-                    Environment.SetEnvironmentVariable("NEWLANVNC_AGENT_TOKEN", old);
+                    if (envToken != IntPtr.Zero) { try { Marshal.FreeHGlobal(envToken); } catch (Exception) { } }
                 }
-                if (!ok)
-                {
-                    Log.Info("logon chat: CreateProcessAsUser " + Marshal.GetLastWin32Error());
-                    return false;
-                }
-                Log.Info("logon chat started pid=" + pi.dwProcessId + " session=" + session);
-                try { CloseHandle(pi.hProcess); } catch (Exception) { }
-                try { CloseHandle(pi.hThread); } catch (Exception) { }
-                return true;
             }
             catch (Exception e)
             {
@@ -218,6 +221,30 @@ namespace NewLanVnc
         static extern bool CreateEnvironmentBlock(out IntPtr env, IntPtr token, bool inherit);
         [DllImport("userenv.dll")]
         static extern bool DestroyEnvironmentBlock(IntPtr env);
+
+        static IntPtr AddEnvVar(IntPtr env, string name, string value)
+        {
+            try
+            {
+                List<string> vars = new List<string>();
+                if (env != IntPtr.Zero)
+                {
+                    IntPtr p = env;
+                    while (true)
+                    {
+                        string s = Marshal.PtrToStringUni(p);
+                        if (string.IsNullOrEmpty(s)) break;
+                        if (!s.StartsWith(name + "=", StringComparison.OrdinalIgnoreCase))
+                            vars.Add(s);
+                        p = IntPtr.Add(p, (s.Length + 1) * 2);
+                    }
+                }
+                vars.Add(name + "=" + value);
+                string block = string.Join("\0", vars.ToArray()) + "\0\0";
+                return Marshal.StringToHGlobalUni(block);
+            }
+            catch (Exception) { return IntPtr.Zero; }
+        }
 
         static void EnablePrivilege(string name)
         {
