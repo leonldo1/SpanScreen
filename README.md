@@ -1,15 +1,35 @@
+<div align="center">
+
 # SpanScreen 跨屏
 
-局域网远程协助 + 扩展屏幕 + 多屏协同 + 单进程 AI 应用共享 + 远程会议双向音频，单 exe、双身份、单端口（默认 TCP 16000）TLS 1.2 多路复用：
+**单文件 EXE · 双身份 · 单端口（TCP 16000）TLS 1.2 局域网跨屏协同与 AI 共享平台**
 
-- **让别人连我**：界面常驻普通权限，按需提权启停内置 TightVNC 系统服务，对方输入地址与密码即可接管桌面（默认 7 天有效期，支持延长一次 24 小时）。
-- **我连别人**：自研 C# RFB 客户端，支持 Tight（含动态画质与无损补清）/ ZRLE / Hextile / Raw / CopyRect 解码，64 位支持单边 ≤ 16384、总像素 ≤ 3600 万（兼容双 4K + 笔记本屏及三屏组合）；支持副屏可视化框选只读、聊天、跨机剪贴板、双向文件/文件夹拖放及反向拖拽拉取。
-- **扩展屏**：把对端电脑当作第二块显示器（Virtual-Display-Driver 虚拟显示驱动 + DXGI 采集 + Media Foundation H.264 硬编/软解推流 + RFB 区域回退中继 + 启动自愈清扫幽灵副屏）。
-- **多屏协同**：两台 Win10/11 主机保持各自独立桌面与壁纸，通过边缘穿越（适配异形多屏分辨率）无缝漫游键鼠，并可将应用窗口跨机拖到对端显示器渲染为原生悬浮代理窗（支持边缘缩放、任务栏图标、高分 DPI 自动补偿、对端本地中文 IME 上屏、窗口拖回及双向剪贴板）。
-- **单进程 AI 应用共享（免配置内置 `--peer` CLI + 动态 `--mcp`）**：按进程勾选把本机 AI/办公窗口临时出借给对端同事使用，不暴露本机桌面、无需反代或共享账号，附带 3 秒本地操作防抢礼让；工具与参数说明内置于 `SpanScreen.exe --peer`（20 子命令，输出规范 UTF-8 JSON，**免写第三方 AI 配置文件**），同时提供 `SpanScreen.exe --mcp` 动态 MCP Stdio 桥接（14 个 `spanscreen_peer_*` 工具，随会话与权限动态暴露/撤回）。
-- **远程会议双向音频**：在远程控制窗内开启，支持通过 WASAPI Loopback 听取无音响主机的腾讯会议/飞书会议声音，并将控制端笔记本麦克风语音经受控端虚拟音频线（如 VB-Cable / VoiceMeeter）注入线上会议，内置防同端点回声自环守卫、抗抖动环缓与设备热拔插自动重建。
+[![Version](https://img.shields.io/badge/version-v7.0.0-2563EB.svg)](https://github.com/leonldo1/SpanScreen/releases/tag/v7.0.0)
+[![License](https://img.shields.io/badge/license-GPL--2.0--only-16A34A.svg)](LICENSE)
+[![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0EA5E9.svg)](#构建前置条件)
+[![Runtime](https://img.shields.io/badge/.NET%20Framework-4.8-7C3AED.svg)](#构建前置条件)
+[![Self-Tests](https://img.shields.io/badge/self--tests-15%2F15%20passing-10B981.svg)](#测试与质量门禁)
 
-本仓库是 **v7.0.0** 源码，产物名 `SpanScreen.exe`。项目采用 **GPL-2.0-only**。
+**简体中文** | [繁體中文](README.zh-TW.md) | [English](README.en.md) | [日本語](README.ja.md)
+
+</div>
+
+---
+
+## 核心功能速览
+
+SpanScreen 将**被控端与控制端合二为一**为单个约 5.37 MB 的绿色可执行文件 `SpanScreen.exe`，所有能力复用同一端口（默认 TCP `16000`）的 TLS 1.2 + SNI 10 路多路复用隧道，零额外开放端口：
+
+| 模式 / 能力 | 一句话说明 | 核心底层技术与特性 |
+|---|---|---|
+| **远程控制与副屏只读** | 一键开启协助服务或加密接管局域网桌面 | 内置 TightVNC 2.8.88 引擎 + 自研 C# RFB 客户端；Tight/ZRLE/Hextile/Raw/CopyRect；64 位支持单边 ≤ 16384、总像素 ≤ 3600 万（双 4K+）；可视化副屏框选只读；支持明文直连标准 VNC |
+| **聊天、剪贴板与双向拖放** | 跨机文字/图片聊天与文件、文件夹直接互拖 | 单文件上限 4 GiB；支持画面正向拖入、远端反向拖拽拉回本机、保留空子目录；45 种高危后缀与 >10 MiB 双端弹窗确认 + 目录解包逐文件写 MOTW |
+| **扩展屏** | 把对端电脑当作本机第二块高清显示器 | Virtual-Display-Driver 24.12.24 虚拟驱动 + DXGI 采集 + Media Foundation H.264 硬编/软解推流 + RFB 区域回退中继 + 启动自愈清扫幽灵副屏 |
+| **多屏协同** | 独立双桌面、键鼠边缘穿越与跨屏悬浮窗 | 保留双方原生桌面与壁纸；四向边缘穿越（适配异形多屏分辨率）；后台 VDD 舞台 + 双向 H.264 悬浮代理窗，支持边缘缩放、任务栏图标、DPI 自动补偿、对端本地中文 IME 上屏与拖回原机 |
+| **单进程 AI 应用共享** | 仅出借单个 AI/办公窗口，免写配置安全回写对端 | 按进程勾选共享（含同进程弹窗，不露桌面）+ 3 秒本地防抢礼让；内置免配置 `SpanScreen.exe --peer`（20 子命令 UTF-8 JSON）与 `--mcp` 动态 MCP（14 工具）；借用方强锁单一工作目录沙箱 |
+| **远程会议双向音频** | 无音响/无麦主机也能用笔记本参会听讲与发言 | 仅远程控制窗内可用；WASAPI Loopback 48kHz 立体声下行听会议声 + 本机麦经受控端虚拟音频线（VB-Cable / VoiceMeeter）上行注入；回声自环守卫、抗抖动环缓、热拔插退避自动重建 |
+
+本仓库是 **v7.0.0** 源码，产物名 `SpanScreen.exe`。项目采用 **GPL-2.0-only**，变更明细见 [docs/CHANGELOG.md](docs/CHANGELOG.md)。
 
 ## 目录结构
 
@@ -83,7 +103,7 @@ powershell -ExecutionPolicy Bypass -File tests\invite_smoke.ps1
 
 ## 第三方与许可
 
-- **TightVNC Server 2.8.88**：GPL-2.0。被控端引擎基于其源码修改（含命名空间隔离及 UAC 安全桌面切换防卡死修复），完整对应源码见 `src/agent/engine-src/tightvnc-2.8.88-newlanvnc-src.zip`，完整修改列表见 `src/agent/engine-src/MODIFICATIONS.txt`。
+- **TightVNC Server 2.8.88**：GPL-2.0。被控端引擎基于其源码修改（含命名空间隔离及 UAC 安全桌面切换防卡死修复），完整对应源码见 `src/agent/engine-src/tightvnc-2.8.88-newlanvnc-src.zip`，完整修改列表见 [src/agent/engine-src/MODIFICATIONS.txt](src/agent/engine-src/MODIFICATIONS.txt)。
 - **Virtual-Display-Driver 24.12.24-x64**：MIT。仅提供虚拟显示器驱动；许可与来源见 `src/viewer/vendor/vdd-24.12.24-x64/LICENSE.txt` 和 `NOTICE.txt`。
 - DXGI、Media Foundation、DisplayConfig、WASAPI (Core Audio)、UI Automation 均为 Windows 公开 API。
 
